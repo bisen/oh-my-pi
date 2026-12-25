@@ -536,10 +536,25 @@ function structuredValue(toolName: string, details: Record<string, unknown> | un
 						truncated: details.truncated === true || details.linesTruncated === true,
 					}
 				: undefined;
-		case "bash":
-			return typeof details.exitCode === "number"
-				? { output: text, exit_code: details.exitCode, timed_out: details.timedOut === true }
-				: undefined;
+		case "bash": {
+			// `BashTool` records `details.exitCode` only on a non-zero exit; a non-zero result is an
+			// error and rejects the promise before this runs. A successful command therefore has no
+			// recorded exit code — 0 by contract — but its details still identify a bash result.
+			const isBashResult =
+				typeof details.exitCode === "number" ||
+				details.timedOut === true ||
+				typeof details.timeoutSeconds === "number" ||
+				details.timeoutDisabled === true ||
+				typeof details.wallTimeMs === "number" ||
+				typeof details.wallTimeNoticeEmitted === "boolean" ||
+				Array.isArray(details.backgroundJobs);
+			if (!isBashResult) return undefined;
+			return {
+				output: text,
+				exit_code: typeof details.exitCode === "number" ? details.exitCode : 0,
+				timed_out: details.timedOut === true,
+			};
+		}
 		case "read": {
 			// The read tool records the exact continuation line in details.nextOffset for limited pages,
 			// unscanned windows, and byte-capped truncations. Fall back to output-meta truncation stats

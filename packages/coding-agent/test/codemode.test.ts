@@ -267,6 +267,23 @@ return out.join(" | ");`,
 		expect(output).toContain("2:a.ts,b.ts");
 	}, 30_000);
 
+	it("surfaces a structured value for bash even when the command exits 0", async () => {
+		// BashTool records `details.exitCode` only on a non-zero exit, so a successful run's details
+		// carry the other bash fields but no exitCode. The script still gets the full shape.
+		const bash = tool("bash", () => ({
+			content: [{ type: "text", text: "hi\n" }],
+			details: { wallTimeNoticeEmitted: false, timeoutSeconds: 300, wallTimeMs: 12.5 },
+		}));
+		const { session } = sessionWith([bash]);
+		const result = await executeCodemode({
+			toolCallId: "cm-bash-ok",
+			code: `const v = await tools.bash({ command: "echo hi" }); return JSON.stringify({ exit_code: v.exit_code, timed_out: v.timed_out, out: v.output });`,
+			session,
+		});
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain('{"exit_code":0,"timed_out":false,"out":"hi\\n"}');
+	}, 30_000);
+
 	it("groups MCP servers into namespaces only above mcp.namespaceThreshold", () => {
 		const mcp = (server: string, toolName: string): AgentTool => {
 			const entry = tool(`mcp__${server}_${toolName}`, () => text("ok"), `${toolName} on ${server}`);
