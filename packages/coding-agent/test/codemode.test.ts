@@ -2,7 +2,11 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { executeCodemode, readCodemodeStore } from "@oh-my-pi/pi-coding-agent/codemode/runtime";
+import {
+	executeCodemode,
+	readCodemodeStore,
+	resolveCodemodeDeadline,
+} from "@oh-my-pi/pi-coding-agent/codemode/runtime";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { CodemodeTool } from "@oh-my-pi/pi-coding-agent/tools/codemode";
@@ -167,6 +171,30 @@ describe("codemode", () => {
 			toolCallId: "cm-5",
 			code: `// @options: {"timeout_ms": 300}\nwhile (true) {}`,
 			session,
+		});
+		expect(result.isError).toBe(true);
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain("Script timed out");
+		// 300 ms clamps up to the tool's 1 s minimum and reports the clamp like eval and bash.
+		expect(result.details?.notice).toBe("[timeout clamped: 0.3s → 1s]");
+	}, 30_000);
+
+	it("defaults to the declared 30 s deadline and caps it with tools.maxTimeout", async () => {
+		const { session } = sessionWith([]);
+		expect(resolveCodemodeDeadline(session).deadlineMs).toBe(30_000);
+		expect(resolveCodemodeDeadline(session, 10_000)).toEqual({ deadlineMs: 10_000 });
+
+		const capped = sessionWith([], { settings: { "tools.maxTimeout": 5 } });
+		expect(resolveCodemodeDeadline(capped.session).deadlineMs).toBe(5_000);
+		expect(resolveCodemodeDeadline(capped.session, 60_000)).toEqual({
+			deadlineMs: 5_000,
+			notice: "[timeout clamped: 60s → 5s]",
+		});
+		// A script with no options line stops at the configured ceiling, not a hardcoded 300 s.
+		const result = await executeCodemode({
+			toolCallId: "cm-7",
+			code: `while (true) {}`,
+			session: capped.session,
 		});
 		expect(result.isError).toBe(true);
 		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");

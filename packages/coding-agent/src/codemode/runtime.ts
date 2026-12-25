@@ -36,7 +36,10 @@ import { renderToolSample } from "@earendil-works/pi-codemode/declarations";
 import { callSessionTool } from "../eval/js/tool-bridge";
 import { groupMCPNamespaces } from "../mcp/eval-namespaces";
 import type { ToolSession } from "../tools";
+import { formatTimeoutClampNotice } from "../tools/details/bash";
 import type { OutputMeta } from "../tools/output-meta-format";
+import { cfgToolsMaxTimeout } from "../tools/settings";
+import { clampTimeout } from "../tools/tool-timeouts";
 import { embeddedQuickJSWasmPath } from "./embedded-wasm";
 
 /** Name the model calls the tool by. */
@@ -145,6 +148,35 @@ export interface CodemodeToolDetails {
 	usage?: unknown;
 	/** Output metadata when the outer result was spilled/truncated. */
 	meta?: OutputMeta;
+	/** Timeout-clamp notice when the script's `timeout_ms` was clamped to the tool's range or `tools.maxTimeout`. */
+	notice?: string;
+}
+
+/** Resolved deadline of one script: the tool default, a script's `timeout_ms`, both clamped to `tools.maxTimeout`. */
+export interface CodemodeDeadline {
+	/** Deadline in milliseconds, including time spent waiting for a worker. */
+	deadlineMs: number;
+	/** The script's `timeout_ms` is advertised only after clamping when it changed. */
+	notice?: string;
+}
+
+/**
+ * Resolve one script's deadline the way `eval` resolves a cell's timeout: an omitted `timeout_ms`
+ * uses the tool default (`TOOL_TIMEOUTS.codemode.default`), a script's `timeout_ms` is clamped to
+ * the tool's `min`–`max` range, and `tools.maxTimeout` caps both. A clamped request carries the
+ * same `[timeout clamped: Xs → Ys]` notice eval and bash emit.
+ */
+export function resolveCodemodeDeadline(session: ToolSession | undefined, requestedMs?: number): CodemodeDeadline {
+	const maxTimeout = session ? cfgToolsMaxTimeout.get(session.settings) : undefined;
+	if (requestedMs === undefined) {
+		return { deadlineMs: clampTimeout("codemode", undefined, maxTimeout) * 1000 };
+	}
+	const requestedSec = requestedMs / 1000;
+	const effectiveSec = clampTimeout("codemode", requestedSec, maxTimeout);
+	return {
+		deadlineMs: effectiveSec * 1000,
+		...(effectiveSec !== requestedSec ? { notice: formatTimeoutClampNotice(requestedSec, effectiveSec) } : {}),
+	};
 }
 
 const ARGS_PREVIEW_CHARS = 200;
@@ -353,10 +385,19 @@ export function buildCodemodeCatalog(callables: readonly CodemodeCallable[]): {
 	return { catalog, section, declarations };
 }
 
-/** The tool description: pi-codemode's fixed description plus the live tool section. */
+/** The tool description: pi-codemode's fixed description, the live deadline, and the tool section. */
 export function codemodeDescription(session: ToolSession | undefined): string {
 	const section = session ? buildCodemodeCatalog(collectCodemodeCallables(session)).section : undefined;
-	const parts = [CODEMODE_DESCRIPTION];
+	const defaultSec = resolveCodemodeDeadline(session, undefined).deadlineMs / 1000;
+	const maxTimeout = session ? cfgToolsMaxTimeout.get(session.settings) : undefined;
+	const ceiling =
+		maxTimeout !== undefined && maxTimeout > 0
+			? ` Configured tools.maxTimeout: ${maxTimeout}s caps every script.`
+			: "";
+	const parts = [
+		CODEMODE_DESCRIPTION,
+		`A script without \`// @options: {"timeout_ms": …}\` stops after ${defaultSec}s; a requested timeout clamps to 1–3600s.${ceiling}`,
+	];
 	if (section) parts.push(`## codemode\n\n${section}`);
 	return parts.join("\n\n");
 }
@@ -473,7 +514,7 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 	const callables = collectCodemodeCallables(session);
 	const { catalog, declarations } = buildCodemodeCatalog(callables);
 
-	const deadline = sourceOptions.timeoutMs ?? Number.POSITIVE_INFINITY;
+	const { deadlineMs: deadline, notice } = resolveCodemodeDeadline(session, sourceOptions.timeoutMs);
 	const waitStartedAt = performance.now();
 	const admission = await reserveCodemodeWorker(signal, Math.min(deadline, CODEMODE_WORKER_WAIT_MS));
 	const waitedMs = performance.now() - waitStartedAt;
@@ -489,9 +530,10 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 		return {
 			content: [
 				{ type: "text", text: `Script failed\nWall time ${waited} seconds\nOutput:\n` },
+				...(notice ? [{ type: "text" as const, text: notice }] : []),
 				{ type: "text", text: `Script error:\n${error}\n\nThe script did not start.` },
 			],
-			details: { calls: [] },
+			details: { calls: [], ...(notice ? { notice } : {}) },
 			isError: true,
 		};
 	}
@@ -579,7 +621,7 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 			{
 				tools: sandboxTools,
 				globals: discoveryGlobals,
-				timeoutMs: Number.isFinite(deadline) ? Math.max(1, Math.round(deadline - waitedMs)) : 300_000,
+				timeoutMs: Math.max(1, Math.round(deadline - waitedMs)),
 				memoryLimitBytes: CODEMODE_MEMORY_LIMIT_BYTES,
 			},
 			codemodeLauncher({
@@ -617,10 +659,15 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 	const header = `${result.ok ? "Script completed" : "Script failed"}\nWall time ${wallTime} seconds\nOutput:\n`;
 	const taskUsage = combineCallUsages(calls);
 	return {
-		content: [{ type: "text", text: header }, ...output],
+		content: [
+			{ type: "text", text: header },
+			...(notice ? [{ type: "text" as const, text: notice }] : []),
+			...output,
+		],
 		details: {
 			calls: calls.map(call => ({ ...call })),
 			...(taskUsage ? { usage: taskUsage } : {}),
+			...(notice ? { notice } : {}),
 		},
 		...(result.ok ? {} : { isError: true }),
 	};
