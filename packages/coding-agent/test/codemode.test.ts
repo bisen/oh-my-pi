@@ -431,6 +431,89 @@ return out.join(" | ");`,
 		await fs.rm(path.dirname(spillPath), { recursive: true, force: true });
 	}, 30_000);
 
+	it("marks a column-capped read as truncated in the script value", async () => {
+		const read = tool("read", () => ({
+			content: [{ type: "text", text: "long line…" }],
+			details: { meta: { limits: { columnTruncated: { maxColumn: 768 } } } },
+		}));
+		const { session } = sessionWith([read]);
+		const result = await executeCodemode({
+			toolCallId: "cm-col",
+			code: `const v = await tools.read({ path: "long.txt" }); return JSON.stringify({ truncated: v.truncated, next: v.nextOffset ?? null });`,
+			session,
+		});
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain('{"truncated":true,"next":null}');
+	}, 30_000);
+
+	it("keeps a failed nested task's salvaged usage", async () => {
+		const task = tool("task", () => ({
+			content: [{ type: "text", text: "subagent failed" }],
+			details: { usage: { input: 40, output: 10, totalTokens: 50, cost: { total: 0.25 } } },
+			isError: true,
+		}));
+		const { session } = sessionWith([task]);
+		const result = await executeCodemode({
+			toolCallId: "cm-task-fail",
+			code: `try { await tools.task({ prompt: "x" }); } catch {} return "done";`,
+			session,
+		});
+		expect(result.details?.calls[0]?.usage).toEqual({
+			input: 40,
+			output: 10,
+			totalTokens: 50,
+			cost: { total: 0.25 },
+		});
+	}, 30_000);
+
+	it("renders real parameter types in declarations via the wire schema", () => {
+		const read = {
+			name: "read",
+			description: "read",
+			parameters: type({ path: "string" }),
+			execute: async () => text("ok"),
+		} as unknown as AgentTool;
+		const { declarations } = buildCodemodeCatalog([{ tool: read, description: "read" }]);
+		expect(declarations.get("read")).toContain("path: string");
+	});
+
+	it("namespaces reserved MCP server names and aliases tools.<namespace>.<method>", () => {
+		const mcp = (server: string, toolName: string): AgentTool => {
+			const entry = tool(`mcp__${server}_${toolName}`, () => text("ok"), `${toolName} on ${server}`);
+			Object.assign(entry, { mcpServerName: server, mcpToolName: toolName });
+			return entry;
+		};
+		const entries = [mcp("fetch", "a"), mcp("fetch", "b"), mcp("fetch", "c")];
+		const grouped = buildCodemodeCatalog(
+			entries.map(entry => ({ tool: entry, description: entry.description })),
+			2,
+		);
+		expect(grouped.catalog.namespaces.map(namespace => namespace.name)).toEqual(["fetch_mcp"]);
+		expect(grouped.catalog.tools.every(entry => entry.namespace === "fetch_mcp")).toBe(true);
+		expect(grouped.aliases.get("fetch_mcp__a")).toBe("mcp__fetch_a");
+	});
+
+	it("lists connecting MCP servers as pending namespaces in the discovery catalog", () => {
+		const { session } = sessionWith([]);
+		const manager = {
+			listServers: () => [{ name: "github", origin: "config", transport: "stdio", status: "connecting", tools: [] }],
+			waitForPendingConnections: () => Promise.resolve(),
+		};
+		const pending = collectCodemodePendingNamespaces(
+			{ ...session, mcpManager: manager } as never,
+			buildCodemodeCatalog([]).catalog,
+		);
+		const { catalog } = buildCodemodeCatalog([], 0, pending);
+		expect(catalog.namespaces).toEqual([
+			{
+				name: "github",
+				description: "MCP server github (connecting)",
+				aliases: ["github"],
+				pending: true,
+			},
+		]);
+	});
+
 	it("hides direct declarations except codemode and loop essentials in only mode", () => {
 		const selected = ["codemode", "read", "glob", "mcp__github_list", "task", "ask", "todo", "yield", "wait", "goal"];
 		// off/on: nothing hidden.

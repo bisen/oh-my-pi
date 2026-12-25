@@ -9,7 +9,7 @@
  * persistence all apply exactly as for a direct call. Only the script's output reaches the model.
  */
 import { Worker } from "node:worker_threads";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import { type ImageContent, type TextContent, toolWireSchema } from "@oh-my-pi/pi-ai";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, spillUrl, workerHostEntry } from "@oh-my-pi/pi-utils";
 import {
@@ -445,56 +445,89 @@ export function resolveCodemodeNamespaceThreshold(session: ToolSession | undefin
 export function buildCodemodeCatalog(
 	callables: readonly CodemodeCallable[],
 	namespaceThreshold = 0,
+	pendingNamespaces: readonly CodemodePendingNamespace[] = [],
 ): {
 	catalog: DiscoveryCatalog;
 	section: string | undefined;
 	declarations: Map<string, string>;
+	/** Sandbox call names (`<namespace>__<method>`) that resolve to the tool's registry name. */
+	aliases: Map<string, string>;
 } {
 	const tools = callables.map(entry => entry.tool);
 	// `buildMCPServerTrees` sizes each server's members regardless of `groupAbove`, so filter
-	// servers at or below the threshold out of the namespace list, then group the rest.
-	const grouped = new Set<string>();
+	// servers at or below the threshold out of the namespace list, then group the rest. Match on
+	// the tree's raw server names, not its base: `groupMCPNamespaces` renames reserved bases
+	// (`fetch` → `fetch_mcp`), so the base is not the namespace's final name.
+	const groupedServers = new Set<string>();
 	if (namespaceThreshold > 0) {
 		for (const tree of buildMCPServerTrees(tools, { groupAbove: namespaceThreshold })) {
-			if (tree.size > namespaceThreshold) grouped.add(tree.base);
+			if (tree.size > namespaceThreshold) for (const server of tree.servers) groupedServers.add(server);
 		}
 	}
 	const namespaces =
-		grouped.size === 0
+		groupedServers.size === 0
 			? []
 			: groupMCPNamespaces(tools, { taken: new Set(), groupAbove: namespaceThreshold }).filter(namespace =>
-					grouped.has(namespace.name),
+					namespace.servers.some(server => groupedServers.has(server)),
 				);
 	const namespaceOf = new Map<string, string>();
+	// Aliases let scripts call `tools.<namespace>.<method>` (or `tools.<namespace>__<method>`): the
+	// sandbox resolves those by `__`-separated name segments, while registry names are
+	// `mcp__<server>_<tool>` and would not resolve under the namespace name.
+	const aliases = new Map<string, string>();
+	const callableNames = new Set(callables.map(({ tool }) => tool.name));
 	for (const namespace of namespaces) {
-		for (const method of namespace.methods) namespaceOf.set(method.tool.name, namespace.name);
+		for (const method of namespace.methods) {
+			namespaceOf.set(method.tool.name, namespace.name);
+			const alias = `${namespace.name}__${method.name}`;
+			if (!callableNames.has(alias)) aliases.set(alias, method.tool.name);
+		}
 		for (const group of namespace.groups) {
-			for (const method of group.methods) namespaceOf.set(method.tool.name, namespace.name);
+			for (const method of group.methods) {
+				namespaceOf.set(method.tool.name, namespace.name);
+				const alias = `${namespace.name}__${group.name}__${method.name}`;
+				if (!callableNames.has(alias)) aliases.set(alias, method.tool.name);
+			}
 		}
 	}
 	const discoveryTools: DiscoveryTool[] = callables.map(({ tool, description }) => ({
 		name: tool.name,
 		description,
-		inputSchema: tool.parameters as never,
+		inputSchema: toolWireSchema(tool) as DiscoveryTool["inputSchema"],
 		namespace: namespaceOf.get(tool.name),
 	}));
-	const discoveryNamespaces: DiscoveryNamespace[] = namespaces.map(namespace => ({
-		name: namespace.name,
-		description: `MCP server ${namespace.servers.join(", ")}`,
-		aliases: namespace.servers,
-	}));
+	const discoveryNamespaces: DiscoveryNamespace[] = [
+		...namespaces.map(namespace => ({
+			name: namespace.name,
+			description: `MCP server ${namespace.servers.join(", ")}`,
+			aliases: namespace.servers,
+		})),
+		// Connecting servers are listed as pending so `api("<namespace>")` waits for them and the
+		// section marks them connecting; without the entry a lookup never matches a pending name.
+		...pendingNamespaces.map(entry => ({
+			name: entry.namespace,
+			description: `MCP server ${entry.server} (connecting)`,
+			aliases: [entry.server],
+			pending: true,
+		})),
+	];
 	const catalog: DiscoveryCatalog = { tools: discoveryTools, namespaces: discoveryNamespaces };
 	const declarations = new Map(discoveryTools.map(tool => [tool.name, renderToolSample(tool)] as const));
 	// ~1200 tokens of declarations in the prompt; the rest stay one-line names plus `api()` on demand.
 	const section = codemodeSection(catalog, 1200);
-	return { catalog, section, declarations };
+	return { catalog, section, declarations, aliases };
 }
 
 /** The tool description: pi-codemode's fixed description, the live deadline, and the tool section. */
 export function codemodeDescription(session: ToolSession | undefined): string {
-	const section = session
-		? buildCodemodeCatalog(collectCodemodeCallables(session), resolveCodemodeNamespaceThreshold(session)).section
-		: undefined;
+	let section: string | undefined;
+	if (session) {
+		const callables = collectCodemodeCallables(session);
+		const threshold = resolveCodemodeNamespaceThreshold(session);
+		const base = buildCodemodeCatalog(callables, threshold);
+		const pending = collectCodemodePendingNamespaces(session, base.catalog);
+		section = pending.length > 0 ? buildCodemodeCatalog(callables, threshold, pending).section : base.section;
+	}
 	const defaultSec = resolveCodemodeDeadline(session, undefined).deadlineMs / 1000;
 	const maxTimeout = session ? cfgToolsMaxTimeout.get(session.settings) : undefined;
 	const ceiling =
@@ -568,7 +601,15 @@ function structuredValue(toolName: string, details: Record<string, unknown> | un
 					: typeof metaTruncation?.nextOffset === "number"
 						? metaTruncation.nextOffset
 						: undefined;
-			const truncated = truncation?.truncated === true || metaTruncation !== undefined || nextOffset !== undefined;
+			// A column-capped line (`meta.limits.columnTruncated`) is cut with an ellipsis and no
+			// `nextOffset`; it is still a partial read, so it must not report `truncated: false`.
+			const limits = meta && isRecord(meta.limits) ? meta.limits : undefined;
+			const columnTruncated = limits?.columnTruncated !== undefined && limits.columnTruncated !== null;
+			const truncated =
+				truncation?.truncated === true ||
+				metaTruncation !== undefined ||
+				nextOffset !== undefined ||
+				columnTruncated;
 			return { text, truncated, ...(nextOffset !== undefined ? { nextOffset } : {}) };
 		}
 		default:
@@ -639,9 +680,14 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 	publish();
 
 	const callables = collectCodemodeCallables(session);
-	const { catalog, declarations } = buildCodemodeCatalog(callables, resolveCodemodeNamespaceThreshold(session));
+	const namespaceThreshold = resolveCodemodeNamespaceThreshold(session);
+	const baseCatalog = buildCodemodeCatalog(callables, namespaceThreshold);
+	const pendingNamespaces = collectCodemodePendingNamespaces(session, baseCatalog.catalog);
+	const { catalog, declarations, aliases } =
+		pendingNamespaces.length > 0
+			? buildCodemodeCatalog(callables, namespaceThreshold, pendingNamespaces)
+			: baseCatalog;
 	const maxToolCalls = resolveCodemodeMaxToolCalls(session);
-	const pendingNamespaces = collectCodemodePendingNamespaces(session, catalog);
 	const pendingByName = new Map(pendingNamespaces.map(entry => [entry.namespace, entry]));
 	const pendingToolNames = pendingNamespaces.map(entry => entry.namespace);
 
@@ -707,6 +753,10 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 			});
 			record.durationMs = performance.now() - rowStartedAt;
 			const valueRecord: Record<string, unknown> | undefined = isRecord(value) ? value : undefined;
+			const details = valueRecord && isRecord(valueRecord.details) ? valueRecord.details : undefined;
+			// Record salvaged task usage even on a failed task: the subagent's tokens were spent
+			// regardless, and TaskTool attaches `details.usage` to error results.
+			if (resolvedName === "task" && details && details.usage !== undefined) record.usage = details.usage;
 			if (valueRecord && valueRecord.isError === true) {
 				const message = String(valueRecord.text ?? `Tool "${resolvedName}" failed`);
 				record.status = "error";
@@ -715,8 +765,6 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 				publish();
 				throw new Error(message);
 			}
-			const details = valueRecord && isRecord(valueRecord.details) ? valueRecord.details : undefined;
-			if (resolvedName === "task" && details && details.usage !== undefined) record.usage = details.usage;
 			// Prewalk arming happens inside `runSessionTool` (eval tool-bridge), shared with eval `tool.*`.
 			record.status = "ok";
 			publish();
@@ -738,11 +786,22 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 		}
 	};
 
-	const sandboxTools: CodemodeTool[] = callables.map(({ tool }) => ({
-		name: tool.name,
-		description: declarations.get(tool.name),
-		execute: (args, { signal: callSignal }) => runNestedCall(tool.name, args, callSignal, async () => tool.name),
-	}));
+	const sandboxTools: CodemodeTool[] = [
+		...callables.map(({ tool }) => ({
+			name: tool.name,
+			description: declarations.get(tool.name),
+			execute: (args: unknown, { signal: callSignal }: { signal: AbortSignal }) =>
+				runNestedCall(tool.name, args, callSignal, async () => tool.name),
+		})),
+		// `<namespace>__<method>` aliases: the sandbox resolves `tools.<namespace>.<method>` to the
+		// `__`-joined name, which is not the registry name for MCP tools (`mcp__<server>_<tool>`).
+		...[...aliases].map(([alias, targetName]) => ({
+			name: alias,
+			description: declarations.get(targetName),
+			execute: (args: unknown, { signal: callSignal }: { signal: AbortSignal }) =>
+				runNestedCall(alias, args, callSignal, async () => targetName),
+		})),
+	];
 
 	/** Wait until a connecting server's tools are registered (bounded, abortable), then find the named tool. */
 	const resolvePendingTool = async (requestedName: string, callSignal: AbortSignal): Promise<string> => {
