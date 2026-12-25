@@ -4,6 +4,7 @@ import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	buildCodemodeCatalog,
+	collectCodemodePendingNamespaces,
 	executeCodemode,
 	readCodemodeStore,
 	resolveCodemodeDeadline,
@@ -297,6 +298,59 @@ return out.join(" | ");`,
 		const { session: defaultSession } = sessionWith(entries);
 		expect(resolveCodemodeNamespaceThreshold(defaultSession)).toBe(12);
 	});
+
+	it("waits for a connecting MCP server and then calls its tool through the bridge", async () => {
+		const mcpTool = (server: string, toolName: string): AgentTool => {
+			const entry = tool(`mcp__${server}_${toolName}`, () => text(`${toolName} ran`), `${toolName} on ${server}`);
+			Object.assign(entry, { mcpServerName: server, mcpToolName: toolName });
+			return entry;
+		};
+		const { session } = sessionWith([]);
+		const registry = new Map<string, AgentTool>();
+		const connecting = Promise.withResolvers<void>();
+		const manager = {
+			listServers: () => [{ name: "github", origin: "config", transport: "stdio", status: "connecting", tools: [] }],
+			waitForPendingConnections: () => connecting.promise,
+		};
+		const pending = collectCodemodePendingNamespaces(
+			{ ...session, mcpManager: manager } as never,
+			buildCodemodeCatalog([]).catalog,
+		);
+		expect(pending).toEqual([{ namespace: "github", server: "github" }]);
+		// A tool arrives while the script waits on the connecting server: resolve the connect when the
+		// script's pending call is observed waiting, not on a wall-clock guess.
+		let sawPendingCall = false;
+		const waiting = Promise.withResolvers<void>();
+		const live = {
+			...session,
+			mcpManager: {
+				...manager,
+				waitForPendingConnections: () => {
+					sawPendingCall = true;
+					waiting.resolve();
+					return connecting.promise;
+				},
+			},
+			getToolForEvalBridge: (name: string) => registry.get(name),
+			getAdvertisedEvalToolNames: () => [...registry.keys()],
+		} as never;
+		const resultPromise = executeCodemode({
+			toolCallId: "cm-10",
+			code: `const out = await tools.github__list_pulls({ owner: "x" }); return out;`,
+			session: live,
+		});
+		await waiting.promise;
+		expect(sawPendingCall).toBe(true);
+		const arrived = mcpTool("github", "list_pulls");
+		registry.set(arrived.name, arrived);
+		connecting.resolve();
+		const result = await resultPromise;
+		expect(result.isError).toBeUndefined();
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain("list_pulls ran");
+		expect(result.details?.calls).toHaveLength(1);
+		expect(result.details?.calls[0]?.status).toBe("ok");
+	}, 30_000);
 
 	it("exposes the codemode tool class with its session catalog description", () => {
 		const { session } = sessionWith([tool("read", () => text(""))]);

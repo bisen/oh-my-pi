@@ -18,8 +18,11 @@ import {
 	type CodemodeOutputItem,
 	type CodemodeResult,
 	type CodemodeTool,
+	comparableName,
+	findToolNamed,
 	loadQuickJSWasm,
 	parseCodemodeSource,
+	pendingNamespaceOf,
 } from "@earendil-works/pi-codemode";
 import type { HostToWorkerMessage, VmStartData } from "@earendil-works/pi-codemode/portable";
 import { CODEMODE_WORKER_ARG } from "../cli/worker-selectors";
@@ -31,12 +34,15 @@ import {
 	type DiscoveryTool,
 	discover,
 	DISCOVERY_GLOBALS,
+	namedNamespaces,
 } from "@earendil-works/pi-codemode/discovery";
 import { renderToolSample } from "@earendil-works/pi-codemode/declarations";
 import { callSessionTool } from "../eval/js/tool-bridge";
 import { groupMCPNamespaces } from "../mcp/eval-namespaces";
-import { buildMCPServerTrees } from "../mcp/namespaces";
+import { buildMCPServerTrees, mcpToolRoute } from "../mcp/namespaces";
 import { cfgMcpNamespaceThreshold } from "../mcp/settings";
+import { createMCPToolName } from "../mcp/tool-bridge";
+import { mcpToolNameParts } from "../mcp/tool-names";
 import type { ToolSession } from "../tools";
 import { formatTimeoutClampNotice } from "../tools/details/bash";
 import type { OutputMeta } from "../tools/output-meta-format";
@@ -362,6 +368,52 @@ export function collectCodemodeCallables(session: ToolSession): CodemodeCallable
 	return callables;
 }
 
+/** A connecting MCP server whose tools may arrive while a script runs, and the namespace they join. */
+export interface CodemodePendingNamespace {
+	/** Namespace name the sandbox resolves `<namespace>__<tool>` calls under. */
+	namespace: string;
+	/** Configured MCP server name. */
+	server: string;
+}
+
+/** How long a pending-namespace call waits for its server's tools before failing. */
+const CODEMODE_PENDING_WAIT_MS = 60_000;
+
+/** The namespace a connecting server will get once its tools arrive, named the same way as any MCP namespace. */
+function pendingNamespaceName(server: string): string {
+	// Reuse the real grouping so reserved-word suffixes (`fetch` → `fetch_mcp`) match what the
+	// server's tools get once they connect.
+	const synthetic = { name: createMCPToolName(server, "pending"), mcpServerName: server, mcpToolName: "pending" };
+	return (
+		groupMCPNamespaces([synthetic as unknown as AgentTool], { taken: new Set(), groupAbove: 0 })[0]?.name ??
+		mcpToolNameParts(server, "pending").server
+	);
+}
+
+/**
+ * Connecting MCP servers whose tools are not in the registry yet. A script may call their tools by
+ * name (`tools.github.list_pulls(...)`); the call waits for the server's connect (bounded, abortable)
+ * and then runs the tool through the normal bridge. Servers already grouped into the catalog are
+ * excluded so a reconnecting server's existing tools keep their normal route.
+ */
+export function collectCodemodePendingNamespaces(
+	session: ToolSession,
+	catalog: DiscoveryCatalog,
+): CodemodePendingNamespace[] {
+	const manager = session.mcpManager;
+	if (!manager) return [];
+	const grouped = new Set(catalog.namespaces.map(namespace => namespace.name));
+	const pending: CodemodePendingNamespace[] = [];
+	for (const server of manager.listServers()) {
+		if (server.status !== "connecting") continue;
+		const namespace = pendingNamespaceName(server.name);
+		if (grouped.has(namespace)) continue;
+		if (pending.some(entry => entry.namespace === namespace)) continue;
+		pending.push({ namespace, server: server.name });
+	}
+	return pending;
+}
+
 /** How many MCP tools a server needs before `codemode` groups it into a namespace (`mcp.namespaceThreshold`). */
 export function resolveCodemodeNamespaceThreshold(session: ToolSession | undefined): number {
 	if (!session) return 0;
@@ -558,6 +610,9 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 	const callables = collectCodemodeCallables(session);
 	const { catalog, declarations } = buildCodemodeCatalog(callables, resolveCodemodeNamespaceThreshold(session));
 	const maxToolCalls = resolveCodemodeMaxToolCalls(session);
+	const pendingNamespaces = collectCodemodePendingNamespaces(session, catalog);
+	const pendingByName = new Map(pendingNamespaces.map(entry => [entry.namespace, entry]));
+	const pendingToolNames = pendingNamespaces.map(entry => entry.namespace);
 
 	const { deadlineMs: deadline, notice } = resolveCodemodeDeadline(session, sourceOptions.timeoutMs);
 	const waitStartedAt = performance.now();
@@ -584,75 +639,139 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 	}
 	let reserved = true;
 
-	const sandboxTools: CodemodeTool[] = callables.map(({ tool }) => ({
-		name: tool.name,
-		description: declarations.get(tool.name),
-		execute: async (args, { signal: callSignal }) => {
-			const record: CodemodeNestedCall = {
-				id: `${toolCallId}/?`,
-				name: tool.name,
-				args: previewArgs(args),
-				status: "running",
-			};
-			calls.push(record);
+	/** Record, budget-check, run, and map one nested call; `toolName` is what the script called. */
+	const runNestedCall = async (
+		toolName: string,
+		args: unknown,
+		callSignal: AbortSignal,
+		resolveToolName: () => Promise<string>,
+	): Promise<unknown> => {
+		const record: CodemodeNestedCall = {
+			id: `${toolCallId}/?`,
+			name: toolName,
+			args: previewArgs(args),
+			status: "running",
+		};
+		calls.push(record);
+		publish();
+		const rowStartedAt = performance.now();
+		if (maxToolCalls > 0 && calls.length > maxToolCalls) {
+			// Budget exhausted: fail this call inside the script without running the tool. A script
+			// can catch it, but no further tool runs until the script ends.
+			const message = `Tool call budget exceeded: this script may make at most ${maxToolCalls} nested tool calls (tools.codemodeMaxToolCalls). ${calls.length - 1} already ran.`;
+			record.durationMs = 0;
+			record.status = "error";
+			record.error = message;
 			publish();
-			const rowStartedAt = performance.now();
-			if (maxToolCalls > 0 && calls.length > maxToolCalls) {
-				// Budget exhausted: fail this call inside the script without running the tool. A script
-				// can catch it, but no further tool runs until the script ends.
-				const message = `Tool call budget exceeded: this script may make at most ${maxToolCalls} nested tool calls (tools.codemodeMaxToolCalls). ${calls.length - 1} already ran.`;
-				record.durationMs = 0;
+			throw new Error(message);
+		}
+		try {
+			const resolvedName = await resolveToolName();
+			record.name = resolvedName;
+			const value = await callSessionTool(resolvedName, args, {
+				session,
+				parentToolCallId: toolCallId,
+				signal: callSignal,
+				cellTimeoutMs: Number.isFinite(deadline) ? deadline : undefined,
+			});
+			record.durationMs = performance.now() - rowStartedAt;
+			const valueRecord: Record<string, unknown> | undefined = isRecord(value) ? value : undefined;
+			if (valueRecord && valueRecord.isError === true) {
+				const message = String(valueRecord.text ?? `Tool "${resolvedName}" failed`);
 				record.status = "error";
-				record.error = message;
-				publish();
-				throw new Error(message);
-			}
-			try {
-				const value = await callSessionTool(tool.name, args, {
-					session,
-					parentToolCallId: toolCallId,
-					signal: callSignal,
-					cellTimeoutMs: Number.isFinite(deadline) ? deadline : undefined,
-				});
-				record.durationMs = performance.now() - rowStartedAt;
-				const valueRecord: Record<string, unknown> | undefined = isRecord(value) ? value : undefined;
-				if (valueRecord && valueRecord.isError === true) {
-					const message = String(valueRecord.text ?? `Tool "${tool.name}" failed`);
-					record.status = "error";
-					record.error =
-						message.length > ERROR_PREVIEW_CHARS ? `${message.slice(0, ERROR_PREVIEW_CHARS - 3)}...` : message;
-					publish();
-					throw new Error(message);
-				}
-				const details = valueRecord && isRecord(valueRecord.details) ? valueRecord.details : undefined;
-				if (tool.name === "task" && details && details.usage !== undefined) record.usage = details.usage;
-				// A bridged write/edit has no top-level toolResult: let prewalk arm on it at the turn boundary.
-				session.recordBridgedToolResult?.(tool.name, {
-					content: [],
-					details: valueRecord?.details,
-					isError: valueRecord?.isError === true,
-				});
-				record.status = "ok";
-				publish();
-				if (typeof value === "string") {
-					const structured = structuredValue(tool.name, details, value);
-					return structured !== undefined ? structured : value;
-				}
-				const text =
-					valueRecord && typeof valueRecord.text === "string" ? valueRecord.text : textOf(value as never);
-				const structured = structuredValue(tool.name, details, text);
-				return structured !== undefined ? structured : text;
-			} catch (error) {
-				record.durationMs = performance.now() - rowStartedAt;
-				record.status = callSignal.aborted ? "cancelled" : "error";
-				const message = error instanceof Error ? error.message : String(error);
 				record.error =
 					message.length > ERROR_PREVIEW_CHARS ? `${message.slice(0, ERROR_PREVIEW_CHARS - 3)}...` : message;
 				publish();
-				throw error;
+				throw new Error(message);
 			}
-		},
+			const details = valueRecord && isRecord(valueRecord.details) ? valueRecord.details : undefined;
+			if (resolvedName === "task" && details && details.usage !== undefined) record.usage = details.usage;
+			// A bridged write/edit has no top-level toolResult: let prewalk arm on it at the turn boundary.
+			session.recordBridgedToolResult?.(resolvedName, {
+				content: [],
+				details: valueRecord?.details,
+				isError: valueRecord?.isError === true,
+			});
+			record.status = "ok";
+			publish();
+			if (typeof value === "string") {
+				const structured = structuredValue(resolvedName, details, value);
+				return structured !== undefined ? structured : value;
+			}
+			const text = valueRecord && typeof valueRecord.text === "string" ? valueRecord.text : textOf(value as never);
+			const structured = structuredValue(resolvedName, details, text);
+			return structured !== undefined ? structured : text;
+		} catch (error) {
+			record.durationMs = performance.now() - rowStartedAt;
+			record.status = callSignal.aborted ? "cancelled" : "error";
+			const message = error instanceof Error ? error.message : String(error);
+			record.error =
+				message.length > ERROR_PREVIEW_CHARS ? `${message.slice(0, ERROR_PREVIEW_CHARS - 3)}...` : message;
+			publish();
+			throw error;
+		}
+	};
+
+	const sandboxTools: CodemodeTool[] = callables.map(({ tool }) => ({
+		name: tool.name,
+		description: declarations.get(tool.name),
+		execute: (args, { signal: callSignal }) => runNestedCall(tool.name, args, callSignal, async () => tool.name),
 	}));
+
+	/** Wait until a connecting server's tools are registered (bounded, abortable), then find the named tool. */
+	const resolvePendingTool = async (requestedName: string, callSignal: AbortSignal): Promise<string> => {
+		const namespace = pendingNamespaceOf(requestedName, pendingToolNames);
+		const entry = namespace === undefined ? undefined : pendingByName.get(namespace);
+		if (!entry) throw new Error(`Tool "${requestedName}" is not available`);
+		const manager = session.mcpManager;
+		if (!manager) throw new Error(`Tool "${requestedName}" is not available: MCP is disabled in this session`);
+		const wait = manager.waitForPendingConnections();
+		const timeout = Promise.withResolvers<"timeout">();
+		const timer = setTimeout(() => timeout.resolve("timeout"), CODEMODE_PENDING_WAIT_MS);
+		const aborted = Promise.withResolvers<"aborted">();
+		const onAbort = () => aborted.resolve("aborted");
+		callSignal.addEventListener("abort", onAbort, { once: true });
+		try {
+			const outcome = await Promise.race([wait.then(() => "connected" as const), timeout.promise, aborted.promise]);
+			if (outcome === "aborted") throw new Error(`Tool "${requestedName}" was cancelled`);
+			if (outcome === "timeout") {
+				throw new Error(
+					`Tool "${requestedName}" is not available: ${entry.namespace} is still connecting after ${CODEMODE_PENDING_WAIT_MS / 1000} seconds`,
+				);
+			}
+		} catch (error) {
+			if (error instanceof Error && error.message.startsWith("Tool ")) throw error;
+			throw new Error(
+				`Tool "${requestedName}" is not available: ${entry.namespace} failed to connect: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		} finally {
+			clearTimeout(timer);
+			callSignal.removeEventListener("abort", onAbort);
+		}
+		const arrived = collectCodemodeCallables(session).filter(({ tool }) => {
+			const route = mcpToolRoute(tool);
+			return route?.server === entry.server;
+		});
+		const match = findToolNamed(
+			arrived.map(({ tool }) => tool),
+			requestedName,
+		);
+		if (match) return match.name;
+		// The script may have written the tool's bare name under the namespace (`tools.github.list_pulls`).
+		const bare = requestedName.startsWith(`${entry.namespace}__`)
+			? requestedName.slice(entry.namespace.length + 2)
+			: requestedName;
+		const byBare = arrived.find(
+			({ tool }) => comparableName(tool.name) === comparableName(createMCPToolName(entry.server, bare)),
+		);
+		if (byBare) return byBare.tool.name;
+		const listed = arrived.map(({ tool }) => tool.name);
+		throw new Error(
+			listed.length === 0
+				? `Tool "${requestedName}" is not available: ${entry.namespace} connected but exposes no tools`
+				: `Tool "${requestedName}" is not available: ${entry.namespace} has no such tool. Its tools: ${listed.slice(0, 10).join(", ")}${listed.length > 10 ? ", ..." : ""}`,
+		);
+	};
 
 	const discoveryGlobals: CodemodeTool[] = DISCOVERY_GLOBALS.map(name => ({
 		name,
@@ -665,7 +784,18 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 					: name === "describeTool"
 						? "(name: string): string | undefined"
 						: "(name: string): unknown",
-		execute: args => discover(catalog, name, Array.isArray(args) ? args : [args]),
+		execute: async (args, { signal: callSignal }) => {
+			const list = Array.isArray(args) ? args : [args];
+			// A lookup that names a connecting namespace waits for it, a minute at most.
+			const pendingNamed = namedNamespaces(catalog, name, list)
+				.filter(namespace => pendingByName.has(namespace.name))
+				.map(namespace => namespace.name);
+			if (pendingNamed.length > 0) {
+				await session.mcpManager?.waitForPendingConnections().catch(() => undefined);
+				if (callSignal.aborted) throw new Error("Discovery lookup was cancelled");
+			}
+			return discover(catalog, name, list);
+		},
 	}));
 
 	let sandbox: CodemodeSandboxBase | undefined;
@@ -687,7 +817,17 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 				},
 			}),
 		);
-		result = await sandbox.execute(code, { signal, store });
+		result = await sandbox.execute(code, {
+			signal,
+			store,
+			...(pendingToolNames.length > 0
+				? {
+						pendingNamespaces: pendingToolNames,
+						executePending: (name, args, { signal: callSignal }) =>
+							runNestedCall(name, args, callSignal, () => resolvePendingTool(name, callSignal)),
+					}
+				: {}),
+		});
 	} finally {
 		await sandbox?.close();
 		if (reserved) {
