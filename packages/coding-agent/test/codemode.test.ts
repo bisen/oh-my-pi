@@ -6,6 +6,7 @@ import {
 	executeCodemode,
 	readCodemodeStore,
 	resolveCodemodeDeadline,
+	resolveCodemodeMaxToolCalls,
 } from "@oh-my-pi/pi-coding-agent/codemode/runtime";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -199,6 +200,46 @@ describe("codemode", () => {
 		expect(result.isError).toBe(true);
 		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
 		expect(output).toContain("Script timed out");
+	}, 30_000);
+
+	it("stops nested calls at the configured call budget", async () => {
+		let ran = 0;
+		const echo = tool("echo", () => {
+			ran++;
+			return text(`ok-${ran}`);
+		});
+		const { session } = sessionWith([echo], { settings: { "tools.codemodeMaxToolCalls": 3 } });
+		expect(resolveCodemodeMaxToolCalls(session)).toBe(3);
+		const result = await executeCodemode({
+			toolCallId: "cm-8",
+			code: `const out = [];
+for (let i = 0; i < 5; i++) {
+	try { out.push(await tools.echo({ i })); } catch (error) { out.push("err: " + error.message); }
+}
+return out.join(" | ");`,
+			session,
+		});
+		expect(result.isError).toBeUndefined();
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain("ok-1 | ok-2 | ok-3 | err: Tool call budget exceeded");
+		expect(ran).toBe(3);
+		expect(result.details?.maxToolCalls).toBe(3);
+		expect(result.details?.calls.map(call => call.status)).toEqual(["ok", "ok", "ok", "error", "error"]);
+	}, 30_000);
+
+	it("leaves the call budget unlimited when set to 0", async () => {
+		const { session } = sessionWith([tool("echo", () => text("ok"))], {
+			settings: { "tools.codemodeMaxToolCalls": 0 },
+		});
+		expect(resolveCodemodeMaxToolCalls(session)).toBe(0);
+		const result = await executeCodemode({
+			toolCallId: "cm-9",
+			code: `for (let i = 0; i < 150; i++) await tools.echo({ i }); return "done";`,
+			session,
+		});
+		expect(result.isError).toBeUndefined();
+		expect(result.details?.calls).toHaveLength(150);
+		expect(result.details?.maxToolCalls).toBe(0);
 	}, 30_000);
 
 	it("surfaces a structured value for the tools scripts read", async () => {

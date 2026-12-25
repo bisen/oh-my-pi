@@ -1515,6 +1515,25 @@ export const cfgToolsCodemode = register({
 	},
 });
 
+export const cfgToolsCodemodeMaxToolCalls = register({
+	id: "tools.codemodeMaxToolCalls",
+	type: "number",
+	default: 100,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "Code Mode Max Tool Calls",
+		description:
+			"Maximum nested tool calls one `codemode` script may make before further calls fail inside the script (0 = no limit).",
+		options: [
+			{ value: "0", label: "No limit" },
+			{ value: "25", label: "25 calls" },
+			{ value: "100", label: "100 calls" },
+			{ value: "500", label: "500 calls" },
+		],
+	},
+});
+
 export const cfgToolsCommandNotices = register({
 	id: "tools.commandNotices",
 	type: "boolean",

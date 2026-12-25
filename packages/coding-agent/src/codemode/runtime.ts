@@ -38,7 +38,7 @@ import { groupMCPNamespaces } from "../mcp/eval-namespaces";
 import type { ToolSession } from "../tools";
 import { formatTimeoutClampNotice } from "../tools/details/bash";
 import type { OutputMeta } from "../tools/output-meta-format";
-import { cfgToolsMaxTimeout } from "../tools/settings";
+import { cfgToolsCodemodeMaxToolCalls, cfgToolsMaxTimeout } from "../tools/settings";
 import { clampTimeout } from "../tools/tool-timeouts";
 import { embeddedQuickJSWasmPath } from "./embedded-wasm";
 
@@ -150,6 +150,14 @@ export interface CodemodeToolDetails {
 	meta?: OutputMeta;
 	/** Timeout-clamp notice when the script's `timeout_ms` was clamped to the tool's range or `tools.maxTimeout`. */
 	notice?: string;
+	/** Nested call budget in force for this execution: 0 means unlimited. */
+	maxToolCalls?: number;
+}
+
+/** Nested call budget for one script: `tools.codemodeMaxToolCalls`, 0 meaning unlimited. */
+export function resolveCodemodeMaxToolCalls(session: ToolSession | undefined): number {
+	const value = session ? cfgToolsCodemodeMaxToolCalls.get(session.settings) : 0;
+	return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
 }
 
 /** Resolved deadline of one script: the tool default, a script's `timeout_ms`, both clamped to `tools.maxTimeout`. */
@@ -394,9 +402,11 @@ export function codemodeDescription(session: ToolSession | undefined): string {
 		maxTimeout !== undefined && maxTimeout > 0
 			? ` Configured tools.maxTimeout: ${maxTimeout}s caps every script.`
 			: "";
+	const maxToolCalls = resolveCodemodeMaxToolCalls(session);
+	const budget = maxToolCalls > 0 ? ` One script may make at most ${maxToolCalls} nested tool calls.` : "";
 	const parts = [
 		CODEMODE_DESCRIPTION,
-		`A script without \`// @options: {"timeout_ms": …}\` stops after ${defaultSec}s; a requested timeout clamps to 1–3600s.${ceiling}`,
+		`A script without \`// @options: {"timeout_ms": …}\` stops after ${defaultSec}s; a requested timeout clamps to 1–3600s.${ceiling}${budget}`,
 	];
 	if (section) parts.push(`## codemode\n\n${section}`);
 	return parts.join("\n\n");
@@ -513,6 +523,7 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 
 	const callables = collectCodemodeCallables(session);
 	const { catalog, declarations } = buildCodemodeCatalog(callables);
+	const maxToolCalls = resolveCodemodeMaxToolCalls(session);
 
 	const { deadlineMs: deadline, notice } = resolveCodemodeDeadline(session, sourceOptions.timeoutMs);
 	const waitStartedAt = performance.now();
@@ -533,7 +544,7 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 				...(notice ? [{ type: "text" as const, text: notice }] : []),
 				{ type: "text", text: `Script error:\n${error}\n\nThe script did not start.` },
 			],
-			details: { calls: [], ...(notice ? { notice } : {}) },
+			details: { calls: [], ...(notice ? { notice } : {}), maxToolCalls },
 			isError: true,
 		};
 	}
@@ -552,6 +563,16 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 			calls.push(record);
 			publish();
 			const rowStartedAt = performance.now();
+			if (maxToolCalls > 0 && calls.length > maxToolCalls) {
+				// Budget exhausted: fail this call inside the script without running the tool. A script
+				// can catch it, but no further tool runs until the script ends.
+				const message = `Tool call budget exceeded: this script may make at most ${maxToolCalls} nested tool calls (tools.codemodeMaxToolCalls). ${calls.length - 1} already ran.`;
+				record.durationMs = 0;
+				record.status = "error";
+				record.error = message;
+				publish();
+				throw new Error(message);
+			}
 			try {
 				const value = await callSessionTool(tool.name, args, {
 					session,
@@ -668,6 +689,7 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 			calls: calls.map(call => ({ ...call })),
 			...(taskUsage ? { usage: taskUsage } : {}),
 			...(notice ? { notice } : {}),
+			maxToolCalls,
 		},
 		...(result.ok ? {} : { isError: true }),
 	};
