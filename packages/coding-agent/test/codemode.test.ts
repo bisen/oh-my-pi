@@ -3,10 +3,12 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
+	buildCodemodeCatalog,
 	executeCodemode,
 	readCodemodeStore,
 	resolveCodemodeDeadline,
 	resolveCodemodeMaxToolCalls,
+	resolveCodemodeNamespaceThreshold,
 } from "@oh-my-pi/pi-coding-agent/codemode/runtime";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -256,6 +258,45 @@ return out.join(" | ");`,
 		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
 		expect(output).toContain("2:a.ts,b.ts");
 	}, 30_000);
+
+	it("groups MCP servers into namespaces only above mcp.namespaceThreshold", () => {
+		const mcp = (server: string, toolName: string): AgentTool => {
+			const entry = tool(`mcp__${server}_${toolName}`, () => text("ok"), `${toolName} on ${server}`);
+			Object.assign(entry, { mcpServerName: server, mcpToolName: toolName });
+			return entry;
+		};
+		const callables = (entries: AgentTool[]) => entries.map(tool => ({ tool, description: tool.description }));
+		// Small server (2 tools) stays flat; large server (4 tools) becomes a namespace.
+		const entries = [
+			mcp("small", "a"),
+			mcp("small", "b"),
+			mcp("big", "one"),
+			mcp("big", "two"),
+			mcp("big", "three"),
+			mcp("big", "four"),
+		];
+		const flat = buildCodemodeCatalog(callables(entries), 0);
+		expect(flat.catalog.namespaces).toEqual([]);
+		expect(flat.catalog.tools.every(tool => tool.namespace === undefined)).toBe(true);
+
+		const grouped = buildCodemodeCatalog(callables(entries), 2);
+		expect(grouped.catalog.namespaces.map(namespace => namespace.name)).toEqual(["big"]);
+		expect(grouped.catalog.tools.filter(tool => tool.namespace === "big").map(tool => tool.name)).toEqual([
+			"mcp__big_one",
+			"mcp__big_two",
+			"mcp__big_three",
+			"mcp__big_four",
+		]);
+		expect(grouped.catalog.tools.filter(tool => tool.namespace === undefined).map(tool => tool.name)).toEqual([
+			"mcp__small_a",
+			"mcp__small_b",
+		]);
+		// The session's setting is what the catalog reads.
+		const { session } = sessionWith(entries, { settings: { "mcp.namespaceThreshold": 2 } });
+		expect(resolveCodemodeNamespaceThreshold(session)).toBe(2);
+		const { session: defaultSession } = sessionWith(entries);
+		expect(resolveCodemodeNamespaceThreshold(defaultSession)).toBe(12);
+	});
 
 	it("exposes the codemode tool class with its session catalog description", () => {
 		const { session } = sessionWith([tool("read", () => text(""))]);

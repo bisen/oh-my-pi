@@ -35,6 +35,8 @@ import {
 import { renderToolSample } from "@earendil-works/pi-codemode/declarations";
 import { callSessionTool } from "../eval/js/tool-bridge";
 import { groupMCPNamespaces } from "../mcp/eval-namespaces";
+import { buildMCPServerTrees } from "../mcp/namespaces";
+import { cfgMcpNamespaceThreshold } from "../mcp/settings";
 import type { ToolSession } from "../tools";
 import { formatTimeoutClampNotice } from "../tools/details/bash";
 import type { OutputMeta } from "../tools/output-meta-format";
@@ -360,14 +362,44 @@ export function collectCodemodeCallables(session: ToolSession): CodemodeCallable
 	return callables;
 }
 
-/** The discovery catalog, prompt section, and per-tool declaration samples for a session. */
-export function buildCodemodeCatalog(callables: readonly CodemodeCallable[]): {
+/** How many MCP tools a server needs before `codemode` groups it into a namespace (`mcp.namespaceThreshold`). */
+export function resolveCodemodeNamespaceThreshold(session: ToolSession | undefined): number {
+	if (!session) return 0;
+	const value = cfgMcpNamespaceThreshold.get(session.settings);
+	return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
+/**
+ * The discovery catalog, prompt section, and per-tool declaration samples for a session.
+ *
+ * MCP servers follow the same rule as `eval` globals and `mcp-<server>` bash commands: a server
+ * with more tools than `mcp.namespaceThreshold` becomes one namespace (with prefix groups above
+ * the same threshold); smaller servers stay flat `tools.<mcp__server_tool>` calls. Threshold 0
+ * disables grouping everywhere.
+ */
+export function buildCodemodeCatalog(
+	callables: readonly CodemodeCallable[],
+	namespaceThreshold = 0,
+): {
 	catalog: DiscoveryCatalog;
 	section: string | undefined;
 	declarations: Map<string, string>;
 } {
 	const tools = callables.map(entry => entry.tool);
-	const namespaces = groupMCPNamespaces(tools, { taken: new Set(), groupAbove: 0 });
+	// `buildMCPServerTrees` sizes each server's members regardless of `groupAbove`, so filter
+	// servers at or below the threshold out of the namespace list, then group the rest.
+	const grouped = new Set<string>();
+	if (namespaceThreshold > 0) {
+		for (const tree of buildMCPServerTrees(tools, { groupAbove: namespaceThreshold })) {
+			if (tree.size > namespaceThreshold) grouped.add(tree.base);
+		}
+	}
+	const namespaces =
+		grouped.size === 0
+			? []
+			: groupMCPNamespaces(tools, { taken: new Set(), groupAbove: namespaceThreshold }).filter(namespace =>
+					grouped.has(namespace.name),
+				);
 	const namespaceOf = new Map<string, string>();
 	for (const namespace of namespaces) {
 		for (const method of namespace.methods) namespaceOf.set(method.tool.name, namespace.name);
@@ -395,7 +427,9 @@ export function buildCodemodeCatalog(callables: readonly CodemodeCallable[]): {
 
 /** The tool description: pi-codemode's fixed description, the live deadline, and the tool section. */
 export function codemodeDescription(session: ToolSession | undefined): string {
-	const section = session ? buildCodemodeCatalog(collectCodemodeCallables(session)).section : undefined;
+	const section = session
+		? buildCodemodeCatalog(collectCodemodeCallables(session), resolveCodemodeNamespaceThreshold(session)).section
+		: undefined;
 	const defaultSec = resolveCodemodeDeadline(session, undefined).deadlineMs / 1000;
 	const maxTimeout = session ? cfgToolsMaxTimeout.get(session.settings) : undefined;
 	const ceiling =
@@ -522,7 +556,7 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 	publish();
 
 	const callables = collectCodemodeCallables(session);
-	const { catalog, declarations } = buildCodemodeCatalog(callables);
+	const { catalog, declarations } = buildCodemodeCatalog(callables, resolveCodemodeNamespaceThreshold(session));
 	const maxToolCalls = resolveCodemodeMaxToolCalls(session);
 
 	const { deadlineMs: deadline, notice } = resolveCodemodeDeadline(session, sourceOptions.timeoutMs);
