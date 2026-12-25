@@ -1504,14 +1504,20 @@ export const cfgToolsCommandInline = register({
 
 export const cfgToolsCodemode = register({
 	id: "tools.codemode",
-	type: "boolean",
-	default: false,
+	type: "enum",
+	values: ["off", "on", "only"] as const,
+	default: "off",
 	ui: {
 		tab: "tools",
 		group: "Discovery & MCP",
 		label: "Code Mode",
 		description:
-			"Add the sandboxed `codemode` tool: one JavaScript script calls other tools in a QuickJS VM and only its output reaches the context. Direct tools stay available beside it.",
+			"Add the sandboxed `codemode` tool: one JavaScript script calls other tools in a QuickJS VM and only its output reaches the context. `only` hides the direct tool declarations so the model routes through `codemode`; `on` keeps them beside it.",
+		options: [
+			{ value: "off", label: "Off", description: "No `codemode` tool." },
+			{ value: "on", label: "On", description: "Add `codemode` beside the direct tools." },
+			{ value: "only", label: "Only", description: "Collapse direct tool declarations into `codemode`." },
+		],
 	},
 });
 

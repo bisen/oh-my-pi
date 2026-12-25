@@ -7,7 +7,7 @@
 - Tool class and schema: `packages/coding-agent/src/tools/codemode.ts`
 - Sandbox, catalog, and nested dispatch: `packages/coding-agent/src/codemode/runtime.ts`
 - Worker entry: `packages/coding-agent/src/codemode/worker-entry.ts`
-- Settings: `tools.codemode` (boolean, default off), `packages/coding-agent/src/tools/settings.ts`
+- Settings: `tools.codemode` (`off` | `on` | `only`, default `off`), `packages/coding-agent/src/tools/settings.ts`
 
 ## Behavior
 
@@ -26,4 +26,8 @@ The first line may be `// @options: {"max_output_tokens": 10000, "timeout_ms": 6
 
 ## Settings
 
-`tools.codemode: true` adds `codemode` beside the direct tools (default off).
+| Value | Effect |
+| ----- | ------ |
+| `off` (default) | No `codemode` tool. |
+| `on` | Add `codemode` beside the direct tools. |
+| `only` | Collapse direct tool declarations to `codemode` plus the loop/user-affordance essentials (`ask`, `todo`, `task`, `yield`, `wait`, `goal`). Hidden tools stay registered and callable from scripts as `tools.<name>(args)` through the same approval-gated bridge. |

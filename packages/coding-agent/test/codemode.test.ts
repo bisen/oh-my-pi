@@ -14,6 +14,7 @@ import {
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { CodemodeTool } from "@oh-my-pi/pi-coding-agent/tools/codemode";
+import { codemodeOnlyHiddenNames } from "@oh-my-pi/pi-coding-agent/codemode/presentation";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
 const text = (value: string): AgentToolResult<unknown> => ({ content: [{ type: "text", text: value }] });
@@ -351,6 +352,29 @@ return out.join(" | ");`,
 		expect(result.details?.calls).toHaveLength(1);
 		expect(result.details?.calls[0]?.status).toBe("ok");
 	}, 30_000);
+
+	it("hides direct declarations except codemode and loop essentials in only mode", () => {
+		const selected = ["codemode", "read", "glob", "mcp__github_list", "task", "ask", "todo", "yield", "wait", "goal"];
+		// off/on: nothing hidden.
+		expect(
+			codemodeOnlyHiddenNames(
+				selected.map(name => ({ name })),
+				false,
+			).size,
+		).toBe(0);
+		// only without codemode selected: nothing hidden (the setting only applies while codemode is on).
+		expect(
+			codemodeOnlyHiddenNames(
+				selected.filter(name => name !== "codemode").map(name => ({ name })),
+				true,
+			).size,
+		).toBe(0);
+		const hidden = codemodeOnlyHiddenNames(
+			selected.map(name => ({ name })),
+			true,
+		);
+		expect([...hidden].sort()).toEqual(["glob", "mcp__github_list", "read"]);
+	});
 
 	it("exposes the codemode tool class with its session catalog description", () => {
 		const { session } = sessionWith([tool("read", () => text(""))]);

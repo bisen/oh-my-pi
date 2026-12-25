@@ -879,7 +879,7 @@ async function buildBuiltinToolPlan(
 		if (name === "edit") return !editDisabled;
 		if (name === "bash") return editDisabled || cfgBashEnabled.get(session.settings);
 		if (name === "eval") return allowEval;
-		if (name === "codemode") return !restrictToolNames && cfgToolsCodemode.get(session.settings);
+		if (name === "codemode") return !restrictToolNames && cfgToolsCodemode.get(session.settings) !== "off";
 		if (name === "debug") return cfgDebugEnabled.get(session.settings);
 		if (name === "todo")
 			return session.prewalkOwnsTodo === true || (!includeYield && cfgTodoEnabled.get(session.settings));

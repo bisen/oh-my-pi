@@ -49,6 +49,7 @@ import {
 	withExplicitSkills,
 } from "../extensibility/skills";
 import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
+import { codemodeOnlyHiddenNames } from "../codemode/presentation";
 import { namespacedMCPToolNames } from "../mcp/namespaces";
 import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
@@ -270,6 +271,10 @@ interface SessionToolsOptions {
 	mcpNamespaceThreshold?: () => number;
 	/** Eval-bound names of the construction slate ({@link SessionTools.getEvalBoundToolNames}). */
 	evalBoundToolNames?: Iterable<string>;
+	/** Whether `tools.codemode` is `only`: direct declarations collapse into `codemode`; read at every apply. */
+	codemodeOnly?: () => boolean;
+	/** Tool names `codemode: only` hid from the construction slate (still enabled, callable through scripts). */
+	codemodeHiddenToolNames?: Iterable<string>;
 	toolCommands?: ToolCommandState;
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
@@ -747,6 +752,7 @@ export class SessionTools {
 	/** Enabled mountable tools presented top-level only because `bash`, the command transport, is not enabled. */
 	#transportDemotedNames = new Set<string>();
 	#bindsMcpToEval: SessionToolsOptions["bindsMcpToEval"];
+	#codemodeOnly: SessionToolsOptions["codemodeOnly"];
 	/**
 	 * Tool command names the current base system prompt renders in its catalog
 	 * (the last rebuild's {@link BuildSystemPromptResult.toolCommandCatalogNames}). Consulted
@@ -849,6 +855,7 @@ export class SessionTools {
 		this.#modelInstructions = options.modelInstructions;
 		this.#getMcpServerInstructions = options.getMcpServerInstructions;
 		this.#bindsMcpToEval = options.bindsMcpToEval;
+		this.#codemodeOnly = options.codemodeOnly;
 		this.#mcpNamespaceThreshold = options.mcpNamespaceThreshold;
 		this.#toolCommands = options.toolCommands;
 		if (this.#toolCommands && this.#toolCommands.tools !== this.#toolRegistry) {
@@ -877,6 +884,9 @@ export class SessionTools {
 		for (const name of this.#toolCommands?.mountedNames ?? []) this.#enabledToolNames.add(name);
 		for (const name of options.evalBoundToolNames ?? []) {
 			this.#evalBoundNames.add(name);
+			this.#enabledToolNames.add(name);
+		}
+		for (const name of options.codemodeHiddenToolNames ?? []) {
 			this.#enabledToolNames.add(name);
 		}
 		this.#presentedMounts = this.#collectPresentedMounts();
@@ -1882,10 +1892,15 @@ export class SessionTools {
 						.map(({ name }) => name)
 				: [],
 		);
+		// `tools.codemode: only` hides the direct declarations of every tool except `codemode` and
+		// the loop/user-affordance essentials. Hidden tools stay in the registry and in the eval
+		// bridge's enabled set, so scripts still call them; only the wire surface shrinks.
+		const codemodeHidden = codemodeOnlyHiddenNames(selectedTools, this.#codemodeOnly?.() === true);
 		const mountEligible = selectedTools.filter(
 			({ name, tool }) =>
 				this.#toolCommands !== undefined &&
 				!(exclusive && evalBound.has(name)) &&
+				!codemodeHidden.has(name) &&
 				!isPresentationPinned(name) &&
 				isMountableAsToolCommand(tool),
 		);
@@ -1896,7 +1911,7 @@ export class SessionTools {
 		const tools: AgentTool[] = [];
 		const validToolNames: string[] = [];
 		for (const { name, tool } of selectedTools) {
-			if (mountNames.has(name) || evalBound.has(name)) continue;
+			if (mountNames.has(name) || evalBound.has(name) || codemodeHidden.has(name)) continue;
 			tools.push(this.#wrapToolForAcpPermission(tool));
 			validToolNames.push(name);
 		}
@@ -1917,7 +1932,7 @@ export class SessionTools {
 		const previousEnabledToolNames = this.#enabledToolNames;
 		const previousEvalBoundNames = this.#evalBoundNames;
 		const previousTransportDemotedNames = this.#transportDemotedNames;
-		this.#enabledToolNames = new Set([...validToolNames, ...mountNames, ...evalBound]);
+		this.#enabledToolNames = new Set([...validToolNames, ...mountNames, ...evalBound, ...codemodeHidden]);
 		this.#evalBoundNames = evalBound;
 		this.#transportDemotedNames = transportDemotedNames;
 		this.#setMountedNames(mountNames);

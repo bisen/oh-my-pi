@@ -435,6 +435,10 @@ export interface AgentSessionConfig {
 	presentationPinnedToolNames?: ReadonlySet<string>;
 	/** Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`); read at every apply. */
 	bindsMcpToEval?: () => boolean;
+	/** Whether `tools.codemode` is `only`: direct tool declarations collapse into `codemode`; read at every apply. */
+	codemodeOnly?: () => boolean;
+	/** Tool names `codemode: only` hid from the construction slate (still enabled, callable through scripts). */
+	codemodeHiddenToolNames?: Iterable<string>;
 	/** Live `mcp.namespaceThreshold`: MCP servers with more tools present as one namespace (0 disables). */
 	mcpNamespaceThreshold?: () => number;
 	/** MCP tools of the initial slate presented as eval namespace methods. */

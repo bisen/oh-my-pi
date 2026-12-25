@@ -3509,6 +3509,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelInstructions: config.modelInstructions,
 			getMcpServerInstructions: config.getMcpServerInstructions,
 			bindsMcpToEval: config.bindsMcpToEval,
+			codemodeOnly: config.codemodeOnly,
+			codemodeHiddenToolNames: config.codemodeHiddenToolNames,
 			mcpNamespaceThreshold: config.mcpNamespaceThreshold,
 			evalBoundToolNames: config.evalBoundToolNames,
 			toolCommands: config.toolCommands,

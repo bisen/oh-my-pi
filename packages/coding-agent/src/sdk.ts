@@ -462,8 +462,10 @@ import {
 	cfgToolsCommands,
 	cfgToolsCommandDocs,
 	cfgToolsCommandInline,
+	cfgToolsCodemode,
 	cfgSessionToolGates,
 } from "./tools/settings";
+import { codemodeOnlyHiddenNames } from "./codemode/presentation";
 import { cfgToolsFormat } from "./session/context-settings";
 import { textToolCallsAllowed } from "./session/text-tool-call-consent";
 import { cfgAutolearnEnabled, cfgAutolearnMaxTurns } from "./autolearn/settings";
@@ -3287,6 +3289,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// with more than `mcp.namespaceThreshold` tools (auto-namespaced). The catalog is built with the
 		// skill description catalog below; until then (and before any MCP tool exists) no namespace is listed.
 		const bindsMcpToEval = (): boolean => !restrictToolNames && cfgMcpEvalNamespaces.get(settings);
+		const codemodeOnly = (): boolean => !restrictToolNames && cfgToolsCodemode.get(settings) === "only";
 		const mcpNamespaceThreshold = (): number => (restrictToolNames ? 0 : cfgMcpNamespaceThreshold.get(settings));
 		// oxlint-disable-next-line prefer-const -- captured by getEvalPreludes before assignment
 		let mcpNamespaces: MCPEvalNamespaceCatalog | undefined;
@@ -5417,6 +5420,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		const initialEvalBound = new Set(initialEvalBoundToolNames);
 		if (initialEvalExclusive) initialToolNames = initialToolNames.filter(name => !initialEvalBound.has(name));
+		// `tools.codemode: only` collapses the initial wire declarations the same way every later apply does.
+		const initialCodemodeHidden = codemodeOnlyHiddenNames(
+			initialToolNames.map(name => ({ name })),
+			codemodeOnly(),
+		);
+		if (initialCodemodeHidden.size > 0) {
+			initialToolNames = initialToolNames.filter(name => !initialCodemodeHidden.has(name));
+		}
 		// Partition the initial enabled set for the command transport. Tool instances
 		// remain in the canonical map; only presentation names move between layers.
 		// Tools run as commands inside the `bash` tool, so mounting engages only
@@ -6425,6 +6436,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,
 			bindsMcpToEval,
+			codemodeOnly,
+			codemodeHiddenToolNames: initialCodemodeHidden,
 			mcpNamespaceThreshold,
 			evalBoundToolNames: initialEvalBoundToolNames,
 			setActiveToolNames: setSessionActiveToolNames,
