@@ -528,16 +528,19 @@ function structuredValue(toolName: string, details: Record<string, unknown> | un
 				? { output: text, exit_code: details.exitCode, timed_out: details.timedOut === true }
 				: undefined;
 		case "read": {
+			// The read tool records the exact continuation line in details.nextOffset for limited pages,
+			// unscanned windows, and byte-capped truncations. Fall back to output-meta truncation stats
+			// for older results.
 			const truncation = isRecord(details.truncation) ? details.truncation : undefined;
 			const meta = isRecord(details.meta) ? details.meta : undefined;
 			const metaTruncation = meta && isRecord(meta.truncation) ? meta.truncation : undefined;
-			const truncated = truncation?.truncated === true || metaTruncation !== undefined;
 			const nextOffset =
-				typeof metaTruncation?.nextOffset === "number"
-					? metaTruncation.nextOffset
-					: truncated && typeof truncation?.totalLines === "number" && typeof truncation.outputLines === "number"
-						? truncation.outputLines + 1
+				typeof details.nextOffset === "number"
+					? details.nextOffset
+					: typeof metaTruncation?.nextOffset === "number"
+						? metaTruncation.nextOffset
 						: undefined;
+			const truncated = truncation?.truncated === true || metaTruncation !== undefined || nextOffset !== undefined;
 			return { text, truncated, ...(nextOffset !== undefined ? { nextOffset } : {}) };
 		}
 		default:

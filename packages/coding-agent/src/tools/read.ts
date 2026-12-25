@@ -3758,8 +3758,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							outputText += `\n\n[More lines in file (${formatBytes(
 								fileSize,
 							)} total; not scanned to EOF). Use ${selectorBase}:${nextOffset}- to continue]`;
+							details = { nextOffset };
+						} else {
+							details = {};
 						}
-						details = {};
 						sourcePath = absolutePath;
 					} else if (truncation?.truncated) {
 						outputText =
@@ -3772,7 +3774,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 								`${selectorBase}:raw:${lineNumber}-${lineNumber}`,
 							)}`;
 						}
-						details = { truncation: toReadTruncationStats(truncation) };
+						const outputLines = truncation.outputLines ?? displayLines.length;
+						const truncatedNextOffset = omittedSelectedLine ? undefined : startLineDisplay + outputLines;
+						details = {
+							truncation: toReadTruncationStats(truncation),
+							...(truncatedNextOffset !== undefined ? { nextOffset: truncatedNextOffset } : {}),
+						};
 						sourcePath = absolutePath;
 						truncationInfo = {
 							result: truncation,
@@ -3792,7 +3799,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						outputText += `\n\n[${
 							totalFileLines - (startLine + userLimitedLines)
 						} more lines in file. Use ${selectorBase}:${nextOffset}- to continue]`;
-						details = {};
+						details = { nextOffset };
 						sourcePath = absolutePath;
 					} else {
 						// No truncation, no user limit exceeded
