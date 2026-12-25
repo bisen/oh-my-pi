@@ -24,6 +24,9 @@
 
 The first line may be `// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}`.
 
+- `timeout_ms`: hard deadline for the whole script, clamped to 1–3600 s and `tools.maxTimeout`; a clamped request emits the `[timeout clamped: …]` notice.
+- `max_output_tokens`: budget for the script's own output (default 10 000, ~4 bytes/token). Output over budget is middle-elided (head + tail kept); a session with an artifacts dir spills the full text to a `local://N.log` file the notice links.
+
 ## Settings
 
 | Value | Effect |

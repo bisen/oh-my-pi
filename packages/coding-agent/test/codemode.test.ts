@@ -1,4 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -374,6 +377,41 @@ return out.join(" | ");`,
 		expect(result.isError).toBeUndefined();
 		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
 		expect(output).toContain("mcp ok");
+	}, 30_000);
+
+	it("middle-elides output past max_output_tokens and spills the full text", async () => {
+		const { session } = sessionWith([]);
+		const spillPath = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "codemode-out-")), "spill.log");
+		(session as { allocateOutputArtifact?: unknown }).allocateOutputArtifact = async () => ({
+			id: "7",
+			path: spillPath,
+		});
+		// 400 KB of text() output; a 1 000-token budget (~4 000 bytes) must middle-elide it.
+		const chunk = "x".repeat(400);
+		const result = await executeCodemode({
+			toolCallId: "cm-out-1",
+			code: `// @options: {"max_output_tokens": 1000}\nfor (let i = 0; i < 1000; i++) text(${JSON.stringify(chunk)});`,
+			session,
+		});
+		expect(result.isError).toBeUndefined();
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain("output truncated to ~1000 tokens");
+		expect(output).toContain("local://7.log");
+		const saved = await Bun.file(spillPath).text();
+		expect(saved).toContain(chunk);
+		expect(saved.length).toBeGreaterThanOrEqual(1000 * 400);
+		expect(result.details?.outputTruncated).toEqual({ maxOutputTokens: 1000 });
+		// Head and tail both survive a middle elision: the truncated block keeps a head window, the
+		// elision marker, and the tail window (not a tail-only cut).
+		const body = result.content
+			.filter((block): block is { type: "text"; text: string } => block.type === "text")
+			.map(block => block.text)
+			.find(text => text.includes("output truncated"));
+		expect(body?.startsWith("==> text 1/1000")).toBe(true);
+		expect(body).toContain("elided from the middle");
+		// The tail window survives right before the notice line.
+		expect(body?.split("\n[output truncated")[0]?.endsWith(chunk)).toBe(true);
+		await fs.rm(path.dirname(spillPath), { recursive: true, force: true });
 	}, 30_000);
 
 	it("hides direct declarations except codemode and loop essentials in only mode", () => {

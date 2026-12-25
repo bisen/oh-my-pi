@@ -11,7 +11,7 @@
 import { Worker } from "node:worker_threads";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
-import { isRecord, workerHostEntry } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, spillUrl, workerHostEntry } from "@oh-my-pi/pi-utils";
 import {
 	CodemodeSandboxBase,
 	type CodemodeError,
@@ -43,6 +43,7 @@ import { buildMCPServerTrees, mcpToolRoute } from "../mcp/namespaces";
 import { cfgMcpNamespaceThreshold } from "../mcp/settings";
 import { createMCPToolName } from "../mcp/tool-bridge";
 import { mcpToolNameParts } from "../mcp/tool-names";
+import { truncateMiddle } from "../tools/streaming-output";
 import type { ToolSession } from "../tools";
 import { formatTimeoutClampNotice } from "../tools/details/bash";
 import type { OutputMeta } from "../tools/output-meta-format";
@@ -160,6 +161,8 @@ export interface CodemodeToolDetails {
 	notice?: string;
 	/** Nested call budget in force for this execution: 0 means unlimited. */
 	maxToolCalls?: number;
+	/** Set when the script's own output passed `max_output_tokens`: the budget that applied. */
+	outputTruncated?: { maxOutputTokens: number };
 }
 
 /** Nested call budget for one script: `tools.codemodeMaxToolCalls`, 0 meaning unlimited. */
@@ -383,6 +386,12 @@ export interface CodemodePendingNamespace {
 /** How long a pending-namespace call waits for its server's tools before failing. */
 const CODEMODE_PENDING_WAIT_MS = 60_000;
 
+/** Default output budget when a script sets no `max_output_tokens` (pi-codemode's upstream default). */
+const CODEMODE_DEFAULT_MAX_OUTPUT_TOKENS = 10_000;
+
+/** Bytes a token is worth when budgeting the script's output (~4 chars/token). */
+const CODEMODE_CHARS_PER_TOKEN = 4;
+
 /** The namespace a connecting server will get once its tools arrive, named the same way as any MCP namespace. */
 function pendingNamespaceName(server: string): string {
 	// Reuse the real grouping so reserved-word suffixes (`fetch` → `fetch_mcp`) match what the
@@ -496,7 +505,7 @@ export function codemodeDescription(session: ToolSession | undefined): string {
 	const budget = maxToolCalls > 0 ? ` One script may make at most ${maxToolCalls} nested tool calls.` : "";
 	const parts = [
 		CODEMODE_DESCRIPTION,
-		`A script without \`// @options: {"timeout_ms": …}\` stops after ${defaultSec}s; a requested timeout clamps to 1–3600s.${ceiling}${budget}`,
+		`A script without \`// @options: {"timeout_ms": …}\` stops after ${defaultSec}s; a requested timeout clamps to 1–3600s. Output beyond \`// @options: {"max_output_tokens": N}\` (default ${CODEMODE_DEFAULT_MAX_OUTPUT_TOKENS}) is middle-elided; a persistent session spills the full text to a \`local://\` artifact.${ceiling}${budget}`,
 	];
 	if (section) parts.push(`## codemode\n\n${section}`);
 	return parts.join("\n\n");
@@ -594,7 +603,7 @@ export interface ExecuteCodemodeOptions {
 export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<AgentToolResult<CodemodeToolDetails>> {
 	const { toolCallId, session, signal, onUpdate } = options;
 	const startedAt = performance.now();
-	let parsed: { code: string; options: { timeoutMs?: number } };
+	let parsed: { code: string; options: { timeoutMs?: number; maxOutputTokens?: number } };
 	try {
 		parsed = parseCodemodeSource(options.code);
 	} catch (error) {
@@ -851,7 +860,45 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 	}
 	const items = formatOutput(scriptOutput);
 	if (!result.ok) items.push({ type: "text", text: `Script error:\n${formatError(result, calls)}` });
-	const output = joinAdjacentText(items);
+	let output = joinAdjacentText(items);
+	// `// @options: {"max_output_tokens": N}` bounds the script's own output (not nested tool
+	// results, which the tools' own spill paths already bound). Chars ≈ tokens ÷ 4. Over budget:
+	// keep head and tail, save the full text as a session artifact when one is available, and
+	// point at it with the same `local://N.log` spill the outer tool wrapper uses.
+	const maxOutputTokens =
+		typeof sourceOptions.maxOutputTokens === "number" && sourceOptions.maxOutputTokens > 0
+			? Math.floor(sourceOptions.maxOutputTokens)
+			: CODEMODE_DEFAULT_MAX_OUTPUT_TOKENS;
+	let outputTruncated: { maxOutputTokens: number } | undefined;
+	const outputText = output.map(block => (block.type === "text" ? block.text : "")).join("\n");
+	const outputBudget = maxOutputTokens * CODEMODE_CHARS_PER_TOKEN;
+	if (Buffer.byteLength(outputText, "utf-8") > outputBudget) {
+		const truncated = truncateMiddle(outputText, {
+			maxBytes: outputBudget,
+			maxHeadBytes: Math.floor(outputBudget / 2),
+		});
+		let artifactId: string | undefined;
+		try {
+			// Same spill path bash uses: an allocated artifact file the read tool serves at `local://`.
+			const artifact = await session.allocateOutputArtifact?.();
+			if (artifact?.path) {
+				await Bun.write(artifact.path, outputText);
+				artifactId = artifact.id;
+			}
+		} catch (error) {
+			logger.warn("Failed to spill codemode output to artifact", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		const elided = truncated.totalBytes - (truncated.outputBytes ?? 0);
+		output = [
+			{
+				type: "text",
+				text: `${truncated.content}\n[output truncated to ~${maxOutputTokens} tokens: ${elided} bytes elided from the middle${artifactId !== undefined ? ` — full output: ${spillUrl(artifactId)}` : ""}]`,
+			},
+		];
+		outputTruncated = { maxOutputTokens };
+	}
 	const wallTime = ((performance.now() - startedAt) / 1000).toFixed(1);
 	const header = `${result.ok ? "Script completed" : "Script failed"}\nWall time ${wallTime} seconds\nOutput:\n`;
 	const taskUsage = combineCallUsages(calls);
@@ -866,6 +913,7 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 			...(taskUsage ? { usage: taskUsage } : {}),
 			...(notice ? { notice } : {}),
 			maxToolCalls,
+			...(outputTruncated ? { outputTruncated } : {}),
 		},
 		...(result.ok ? {} : { isError: true }),
 	};
