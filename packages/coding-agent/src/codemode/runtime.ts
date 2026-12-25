@@ -357,7 +357,11 @@ export interface CodemodeCallable {
 
 /** The tools a script may call, minus `codemode` itself. */
 export function collectCodemodeCallables(session: ToolSession): CodemodeCallable[] {
-	const names = session.getAdvertisedEvalToolNames?.() ?? [];
+	// The eval description's list omits eval-bound MCP tools (`mcp.evalNamespaces` exclusive, or
+	// servers above `mcp.namespaceThreshold` with `eval` selected) because their namespaces
+	// advertise them. Codemode has no eval prelude carrying those namespaces, so it must see the
+	// tools themselves: the full bridge set, which `getEvalBridgeToolNames` reports.
+	const names = session.getEvalBridgeToolNames?.() ?? session.getAdvertisedEvalToolNames?.() ?? [];
 	const callables: CodemodeCallable[] = [];
 	for (const name of names) {
 		if (name === CODEMODE_TOOL_NAME) continue;

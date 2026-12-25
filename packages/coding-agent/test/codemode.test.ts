@@ -55,6 +55,8 @@ function sessionWith(
 		approvalMode?: string;
 		customEntries?: Array<{ customType: string; data: unknown }>;
 		settings?: Record<string, unknown>;
+		/** Names the eval description advertises; defaults to every registry tool. */
+		advertisedEvalToolNames?: string[];
 	} = {},
 ): { session: ToolSession; appended: Array<{ customType: string; data: unknown }> } {
 	const settings = Settings.isolated({ "tools.approvalMode": options.approvalMode ?? "yolo", ...options.settings });
@@ -71,7 +73,8 @@ function sessionWith(
 		settings,
 		getToolByName: name => registry.get(name),
 		getToolForEvalBridge: name => registry.get(name),
-		getAdvertisedEvalToolNames: () => [...registry.keys()],
+		getAdvertisedEvalToolNames: () => options.advertisedEvalToolNames ?? [...registry.keys()],
+		getEvalBridgeToolNames: () => [...registry.keys()],
 		getToolContext: () =>
 			({
 				settings,
@@ -334,6 +337,7 @@ return out.join(" | ");`,
 			},
 			getToolForEvalBridge: (name: string) => registry.get(name),
 			getAdvertisedEvalToolNames: () => [...registry.keys()],
+			getEvalBridgeToolNames: () => [...registry.keys()],
 		} as never;
 		const resultPromise = executeCodemode({
 			toolCallId: "cm-10",
@@ -351,6 +355,25 @@ return out.join(" | ");`,
 		expect(output).toContain("list_pulls ran");
 		expect(result.details?.calls).toHaveLength(1);
 		expect(result.details?.calls[0]?.status).toBe("ok");
+	}, 30_000);
+
+	it("reaches MCP tools the eval description omits because eval namespaces advertise them", async () => {
+		const mcp = tool("mcp__fixture_tool_aa", () => text("mcp ok"), "tool_aa on fixture");
+		Object.assign(mcp, { mcpServerName: "fixture", mcpToolName: "tool_aa" });
+		// `eval` selected: the eval description drops MCP tools above `mcp.namespaceThreshold` (their
+		// namespaces advertise them), but the bridge still accepts them and codemode must see them.
+		const { session } = sessionWith([mcp], {
+			advertisedEvalToolNames: [],
+			settings: { "mcp.namespaceThreshold": 0 },
+		});
+		const result = await executeCodemode({
+			toolCallId: "cm-mcp-1",
+			code: `return await tools.mcp__fixture_tool_aa({});`,
+			session,
+		});
+		expect(result.isError).toBeUndefined();
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain("mcp ok");
 	}, 30_000);
 
 	it("hides direct declarations except codemode and loop essentials in only mode", () => {

@@ -423,6 +423,8 @@ export interface ToolSession {
 	recordBridgedToolResult?: (name: string, result: AgentToolResult) => void;
 	/** Tool names the eval description advertises as callable from cells; frozen with the cached prompt prefix. */
 	getAdvertisedEvalToolNames?: () => readonly string[];
+	/** Every enabled name the eval bridge accepts, including eval-bound MCP tools the eval description omits. */
+	getEvalBridgeToolNames?: () => readonly string[];
 	/** Return whether a built-in tool is active in this turn's tool set. */
 	isToolActive?: (name: string) => boolean;
 	/** Update the active built-in tool predicate when a session changes tools mid-run. */

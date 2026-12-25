@@ -3145,6 +3145,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolForEvalBridge: name => session?.getToolForEvalBridge(name),
 			recordBridgedToolResult: (name, result) => session?.recordBridgedToolResult(name, result),
 			getAdvertisedEvalToolNames: () => session?.getAdvertisedEvalToolNames() ?? [],
+			getEvalBridgeToolNames: () => session?.getEvalBridgeToolNames() ?? [],
 			agentRegistry,
 			// The global lifecycle releases through AgentRegistry.global(); wiring it
 			// onto a caller-supplied registry would report a cancel while releasing an
