@@ -34,4 +34,28 @@ export interface GrepToolDetails {
 	missingPaths?: string[];
 	/** Files skipped as binary although their content matches (cwd-relative display paths). */
 	binaryMatches?: string[];
+	/** Tool-owned programmatic result, attached at the result builder boundary. */
+	structuredContent?: GrepStructuredContent;
+}
+
+/** Tool-owned programmatic grep result (`details.structuredContent`), the contract codemode/eval read. */
+export interface GrepStructuredContent {
+	/** Match counts per file with at least one kept match, ordered as `files`. */
+	matches: Array<{ path: string; count: number }>;
+	/** Total matches kept across files. */
+	count: number;
+	/** Files with kept matches, display-relative. */
+	files: string[];
+	/** True when results were cut (file/per-file limits, match cap, output, or line truncation). */
+	truncated: boolean;
+}
+
+/** Project final grep details onto {@link GrepStructuredContent}. */
+export function grepStructuredContent(details: GrepToolDetails): GrepStructuredContent {
+	return {
+		matches: details.fileMatches ?? [],
+		count: details.matchCount ?? 0,
+		files: details.files ?? [],
+		truncated: details.truncated === true || details.linesTruncated === true,
+	};
 }

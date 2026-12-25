@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ReadToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/read";
+import { readStructuredContent } from "@oh-my-pi/pi-coding-agent/tools/details/read";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -69,5 +70,78 @@ describe("read structured nextOffset", () => {
 		const details = result.details as ReadToolDetails | undefined;
 		expect(details?.truncation?.truncated).toBe(true);
 		expect(details?.nextOffset).toBe((details?.truncation?.outputLines ?? 0) + 1);
+	}, 30_000);
+});
+
+describe("built-in structuredContent contract", () => {
+	it("projects read's final result: text, truncation, nextOffset", async () => {
+		const directory = await tempDirectory();
+		await fs.writeFile(path.join(directory, "data.txt"), rows(25));
+		const tool = new ReadTool(createSession(directory));
+		const limited = await tool.execute("r1", { path: "data.txt" });
+		const limitedValue = limited.details?.structuredContent;
+		expect(limitedValue?.truncated).toBe(true);
+		expect(limitedValue?.nextOffset).toBe(11);
+		expect(limitedValue?.text).toBe(
+			limited.content
+				.filter((block): block is { type: "text"; text: string } => block.type === "text")
+				.map(block => block.text)
+				.join("\n"),
+		);
+		const finalRead = await tool.execute("rf", { path: "data.txt:21-" });
+		expect(finalRead.details?.structuredContent).toEqual({
+			text: expect.any(String),
+			truncated: false,
+		});
+	}, 30_000);
+
+	it("marks a column-capped read truncated without a nextOffset", () => {
+		// The projection reads `meta.limits.columnTruncated`: a cut line is a partial view even with
+		// no page boundary and no `nextOffset`.
+		const value = readStructuredContent({
+			content: [
+				{ type: "text", text: "long line…" },
+				{ type: "text", text: "second block" },
+			],
+			details: { meta: { limits: { columnTruncated: { maxColumn: 768 } } } },
+		});
+		expect(value).toEqual({ text: "long line…\nsecond block", truncated: true });
+		expect(value?.nextOffset).toBeUndefined();
+		// A meta truncation without `details.truncation` is also a partial view.
+		expect(
+			readStructuredContent({
+				content: [{ type: "text", text: "cut" }],
+				details: {
+					meta: {
+						truncation: {
+							direction: "head",
+							nextOffset: 40,
+							truncatedBy: "lines",
+							totalLines: 100,
+							totalBytes: 1000,
+							outputLines: 39,
+							outputBytes: 400,
+						},
+					},
+				},
+			}),
+		).toEqual({ text: "cut", truncated: true });
+	});
+
+	it("projects every read kind through the same outer boundary", async () => {
+		const directory = await tempDirectory();
+		await fs.writeFile(path.join(directory, "small.txt"), "alpha\nbeta\n");
+		const session = createSession(directory);
+		const tool = new ReadTool(session);
+		// Filesystem read.
+		const file = await tool.execute("rf", { path: "small.txt" });
+		expect(file.details?.structuredContent?.truncated).toBe(false);
+		expect(file.details?.structuredContent?.text).toContain("alpha");
+		// Directory read.
+		const dir = await tool.execute("rd", { path: "." });
+		expect(dir.details?.structuredContent?.text).toContain("small.txt");
+		// Delimited read: one call over two parts still projects one final value.
+		const delimited = await tool.execute("rl", { path: "small.txt;small.txt" });
+		expect(delimited.details?.structuredContent?.text).toContain("beta");
 	}, 30_000);
 });

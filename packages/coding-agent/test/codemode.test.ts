@@ -5,9 +5,9 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { buildCodemodeCatalog } from "@oh-my-pi/pi-coding-agent/codemode/catalog";
 import {
-	buildCodemodeCatalog,
-	collectCodemodePendingNamespaces,
+	buildCodemodeSnapshot,
 	executeCodemode,
 	readCodemodeStore,
 	resolveCodemodeDeadline,
@@ -78,6 +78,7 @@ function sessionWith(
 		getToolForEvalBridge: name => registry.get(name),
 		getAdvertisedEvalToolNames: () => options.advertisedEvalToolNames ?? [...registry.keys()],
 		getEvalBridgeToolNames: () => [...registry.keys()],
+		getAdvertisedCodemodeSnapshot: () => buildCodemodeSnapshot(session),
 		getToolContext: () =>
 			({
 				settings,
@@ -252,10 +253,12 @@ return out.join(" | ");`,
 		expect(result.details?.maxToolCalls).toBe(0);
 	}, 30_000);
 
-	it("surfaces a structured value for the tools scripts read", async () => {
+	it("surfaces the tool's own structuredContent for the tools scripts read", async () => {
 		const glob = tool("glob", () => ({
 			content: [{ type: "text", text: "a.ts\nb.ts" }],
-			details: { files: ["a.ts", "b.ts"], fileCount: 2, truncated: false },
+			details: {
+				structuredContent: { files: ["a.ts", "b.ts"], count: 2, truncated: false },
+			},
 		}));
 		const { session } = sessionWith([glob]);
 		const result = await executeCodemode({
@@ -268,11 +271,9 @@ return out.join(" | ");`,
 	}, 30_000);
 
 	it("surfaces a structured value for bash even when the command exits 0", async () => {
-		// BashTool records `details.exitCode` only on a non-zero exit, so a successful run's details
-		// carry the other bash fields but no exitCode. The script still gets the full shape.
 		const bash = tool("bash", () => ({
 			content: [{ type: "text", text: "hi\n" }],
-			details: { wallTimeNoticeEmitted: false, timeoutSeconds: 300, wallTimeMs: 12.5 },
+			details: { structuredContent: { output: "hi\n", exit_code: 0, timed_out: false } },
 		}));
 		const { session } = sessionWith([bash]);
 		const result = await executeCodemode({
@@ -282,6 +283,40 @@ return out.join(" | ");`,
 		});
 		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
 		expect(output).toContain('{"exit_code":0,"timed_out":false,"out":"hi\\n"}');
+	}, 30_000);
+
+	it("does not special-case tool names for structured values", async () => {
+		// An arbitrary custom tool setting `details.structuredContent` works exactly like a
+		// built-in: the field is the whole contract, no registry-name switch involved.
+		const widget = tool("widget", () => ({
+			content: [{ type: "text", text: "widget rendered" }],
+			details: { structuredContent: { state: "ready", n: null } },
+		}));
+		const { session } = sessionWith([widget]);
+		const result = await executeCodemode({
+			toolCallId: "cm-custom",
+			code: `const v = await tools.widget({}); return JSON.stringify(v);`,
+			session,
+		});
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain('{"state":"ready","n":null}');
+	}, 30_000);
+
+	it("keeps falsy structured values (null, false, 0)", async () => {
+		for (const structured of [null, false, 0]) {
+			const flick = tool("flick", () => ({
+				content: [{ type: "text", text: "flick text" }],
+				details: { structuredContent: structured },
+			}));
+			const { session } = sessionWith([flick]);
+			const result = await executeCodemode({
+				toolCallId: "cm-falsy",
+				code: `return JSON.stringify(await tools.flick({}));`,
+				session,
+			});
+			const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+			expect(output).toContain(JSON.stringify(structured));
+		}
 	}, 30_000);
 
 	it("groups MCP servers into namespaces only above mcp.namespaceThreshold", () => {
@@ -336,11 +371,8 @@ return out.join(" | ");`,
 			listServers: () => [{ name: "github", origin: "config", transport: "stdio", status: "connecting", tools: [] }],
 			waitForPendingConnections: () => connecting.promise,
 		};
-		const pending = collectCodemodePendingNamespaces(
-			{ ...session, mcpManager: manager } as never,
-			buildCodemodeCatalog([]).catalog,
-		);
-		expect(pending).toEqual([{ namespace: "github", server: "github" }]);
+		const pending = buildCodemodeSnapshot({ ...session, mcpManager: manager } as never).pendingNamespaces;
+		expect(pending).toEqual([{ name: "github", servers: ["github"] }]);
 		// A tool arrives while the script waits on the connecting server: resolve the connect when the
 		// script's pending call is observed waiting, not on a wall-clock guess.
 		let sawPendingCall = false;
@@ -418,6 +450,10 @@ return out.join(" | ");`,
 		expect(saved).toContain(chunk);
 		expect(saved.length).toBeGreaterThanOrEqual(1000 * 400);
 		expect(result.details?.outputTruncated).toEqual({ maxOutputTokens: 1000 });
+		// The truncation meta records the artifact, so the outer wrapper's spill skips a second
+		// spill of the same text, and the direction is a middle elision.
+		expect(result.details?.meta?.truncation?.artifactId).toBe("7");
+		expect(result.details?.meta?.truncation?.direction).toBe("middle");
 		// Head and tail both survive a middle elision: the truncated block keeps a head window, the
 		// elision marker, and the tail window (not a tail-only cut).
 		const body = result.content
@@ -431,10 +467,56 @@ return out.join(" | ");`,
 		await fs.rm(path.dirname(spillPath), { recursive: true, force: true });
 	}, 30_000);
 
+	it("treats max_output_tokens: 0 as unlimited and rejects negative values", async () => {
+		const { session } = sessionWith([]);
+		const chunk = "x".repeat(400);
+		// 0 tokens = unlimited: 1.2 MB of output passes through untouched.
+		const unlimited = await executeCodemode({
+			toolCallId: "cm-unlimited",
+			code: `// @options: {"max_output_tokens": 0}\nfor (let i = 0; i < 3000; i++) text(${JSON.stringify(chunk)});`,
+			session,
+		});
+		expect(unlimited.isError).toBeUndefined();
+		expect(unlimited.details?.outputTruncated).toBeUndefined();
+		expect(unlimited.details?.meta).toBeUndefined();
+		const unlimitedText = unlimited.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(unlimitedText).not.toContain("output truncated");
+		expect(unlimitedText.length).toBeGreaterThan(1_000_000);
+
+		// A negative value is not a valid option: the upstream source parser rejects it before
+		// the budget runs, so it can never silently shrink or disable the budget.
+		const negative = await executeCodemode({
+			toolCallId: "cm-negative",
+			code: `// @options: {"max_output_tokens": -5}\nreturn 1;`,
+			session,
+		});
+		expect(negative.isError).toBe(true);
+		const negativeText = negative.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(negativeText).toContain("non-negative safe integer");
+	}, 30_000);
+
+	it("assigns sequential nested call ids at record creation", async () => {
+		const { session } = sessionWith([
+			tool("echo", args => text(String((args as { v: number }).v))),
+			tool("fail", () => {
+				throw new Error("nope");
+			}),
+		]);
+		const result = await executeCodemode({
+			toolCallId: "cm-ids",
+			code: `await tools.echo({ v: 1 }); try { await tools.fail({}); } catch {} return await tools.echo({ v: 2 });`,
+			session,
+		});
+		expect(result.details?.calls.map(call => call.id)).toEqual(["cm-ids/1", "cm-ids/2", "cm-ids/3"]);
+		expect(result.details?.calls.every(call => !call.id.endsWith("/?"))).toBe(true);
+	}, 30_000);
+
 	it("marks a column-capped read as truncated in the script value", async () => {
 		const read = tool("read", () => ({
 			content: [{ type: "text", text: "long line…" }],
-			details: { meta: { limits: { columnTruncated: { maxColumn: 768 } } } },
+			details: {
+				structuredContent: { text: "long line…", truncated: true },
+			},
 		}));
 		const { session } = sessionWith([read]);
 		const result = await executeCodemode({
@@ -499,16 +581,174 @@ return out.join(" | ");`,
 			listServers: () => [{ name: "github", origin: "config", transport: "stdio", status: "connecting", tools: [] }],
 			waitForPendingConnections: () => Promise.resolve(),
 		};
-		const pending = collectCodemodePendingNamespaces(
-			{ ...session, mcpManager: manager } as never,
-			buildCodemodeCatalog([]).catalog,
-		);
-		const { catalog } = buildCodemodeCatalog([], 0, pending);
+		const { catalog } = buildCodemodeSnapshot({ ...session, mcpManager: manager } as never);
 		expect(catalog.namespaces).toEqual([
 			{
 				name: "github",
 				description: "MCP server github (connecting)",
 				aliases: ["github"],
+				pending: true,
+			},
+		]);
+	});
+
+	it("advertises pending servers before connection even when namespaceThreshold is 0", () => {
+		const { session } = sessionWith([]);
+		const manager = {
+			listServers: () => [{ name: "fetch", origin: "config", transport: "stdio", status: "connecting", tools: [] }],
+			waitForPendingConnections: () => Promise.resolve(),
+		};
+		const { pendingNamespaces, catalog } = buildCodemodeSnapshot({ ...session, mcpManager: manager } as never);
+		expect(pendingNamespaces).toEqual([{ name: "fetch_mcp", servers: ["fetch"] }]);
+		expect(catalog.namespaces).toEqual([
+			{
+				name: "fetch_mcp",
+				description: "MCP server fetch (connecting)",
+				aliases: ["fetch"],
+				pending: true,
+			},
+		]);
+	});
+
+	it("routes a call through the one pending namespace shared by two connecting servers", async () => {
+		const { session } = sessionWith([]);
+		const registry = new Map<string, AgentTool>();
+		const connecting = Promise.withResolvers<void>();
+		const waiting = Promise.withResolvers<void>();
+		const live = {
+			...session,
+			mcpManager: {
+				listServers: () => [
+					{ name: "foo.bar", origin: "config", transport: "stdio", status: "connecting", tools: [] },
+					{ name: "foo_bar", origin: "config", transport: "stdio", status: "connecting", tools: [] },
+				],
+				waitForPendingConnections: () => {
+					waiting.resolve();
+					return connecting.promise;
+				},
+			},
+			getToolForEvalBridge: (name: string) => registry.get(name),
+			getToolByName: (name: string) => registry.get(name),
+			getEvalBridgeToolNames: () => [...registry.keys()],
+			getAdvertisedEvalToolNames: () => [...registry.keys()],
+		} as never;
+		const resultPromise = executeCodemode({
+			toolCallId: "cm-two-pending",
+			code: `return await tools.foo_bar.ping({});`,
+			session: live,
+		});
+		// Let the script reach the pending wait, then let the dot-named server arrive.
+		await waiting.promise;
+		const arrived = tool("mcp__foo_bar_ping", () => text("foo pong"), "ping");
+		Object.assign(arrived, { mcpServerName: "foo.bar", mcpToolName: "ping" });
+		registry.set(arrived.name, arrived);
+		connecting.resolve();
+		const result = await resultPromise;
+		expect(result.isError).toBeUndefined();
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain("foo pong");
+		expect(result.details?.calls[0]?.id).toBe("cm-two-pending/1");
+	}, 30_000);
+
+	it("names a pending server exactly as its namespace once grouped, at any threshold", () => {
+		const { session } = sessionWith([]);
+		const manager = {
+			listServers: () => [
+				{ name: "fetch", origin: "config", transport: "stdio", status: "connecting", tools: [] },
+				{ name: "123", origin: "config", transport: "stdio", status: "connecting", tools: [] },
+			],
+			waitForPendingConnections: () => Promise.resolve(),
+		};
+		for (const threshold of [0, 1, 12]) {
+			const live = {
+				...session,
+				settings: Settings.isolated({ "mcp.namespaceThreshold": threshold }),
+				mcpManager: manager,
+			} as never;
+			const pending = buildCodemodeSnapshot(live).pendingNamespaces;
+			expect(pending.map(entry => entry.name).sort()).toEqual(["fetch_mcp", "mcp_123"]);
+		}
+		// And the assigned namespace of the grouped server uses the same name.
+		const entries = [tool("mcp__fetch_a", () => text("a")), tool("mcp__fetch_b", () => text("b"))];
+		for (const entry of entries) {
+			Object.assign(entry, {
+				mcpServerName: "fetch",
+				mcpToolName: entry.name.slice("mcp__fetch_".length),
+			});
+		}
+		const grouped = buildCodemodeCatalog(
+			entries.map(entry => ({ tool: entry, description: entry.description })),
+			1,
+		);
+		expect(grouped.catalog.namespaces.map(namespace => namespace.name)).toEqual(["fetch_mcp"]);
+	});
+
+	it("rejects a pending call and a discovery lookup immediately when the script is aborted", async () => {
+		const { session } = sessionWith([]);
+		const never = Promise.withResolvers<void>();
+		const firstEntered = Promise.withResolvers<void>();
+		const secondEntered = Promise.withResolvers<void>();
+		let waitCalls = 0;
+		const manager = {
+			listServers: () => [{ name: "fetch", origin: "config", transport: "stdio", status: "connecting", tools: [] }],
+			waitForPendingConnections: () => {
+				waitCalls++;
+				(waitCalls === 1 ? firstEntered : secondEntered).resolve();
+				return never.promise;
+			},
+		};
+		const live = { ...session, mcpManager: manager } as never;
+
+		// Pending tool call: once the script is inside the pending wait, aborting rejects it at
+		// once rather than after the 60s cap.
+		const callController = new AbortController();
+		const callResult = executeCodemode({
+			toolCallId: "cm-abort-pending",
+			code: `return await tools.fetch_mcp__ping({});`,
+			session: live,
+			signal: callController.signal,
+		});
+		await firstEntered.promise;
+		expect(waitCalls).toBe(1);
+		callController.abort(new Error("user cancelled"));
+		const call = await callResult;
+		expect(call.isError).toBe(true);
+		const callText = call.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(callText).toMatch(/aborted|cancelled/i);
+
+		// Discovery lookup: `api("fetch_mcp")` waits on the pending namespace and abort rejects it too.
+		const lookupController = new AbortController();
+		const lookupResult = executeCodemode({
+			toolCallId: "cm-abort-lookup",
+			code: `const d = await api("fetch_mcp"); return d;`,
+			session: live,
+			signal: lookupController.signal,
+		});
+		// The same manager's wait is entered again by the lookup.
+		await secondEntered.promise;
+		lookupController.abort(new Error("user cancelled"));
+		const lookup = await lookupResult;
+		expect(lookup.isError).toBe(true);
+		const lookupText = lookup.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(lookupText).toMatch(/aborted|cancelled/i);
+	}, 30_000);
+
+	it("groups two connecting servers that sanitize to one base into one pending namespace", () => {
+		const { session } = sessionWith([]);
+		const manager = {
+			listServers: () => [
+				{ name: "foo.bar", origin: "config", transport: "stdio", status: "connecting", tools: [] },
+				{ name: "foo_bar", origin: "config", transport: "stdio", status: "connecting", tools: [] },
+			],
+			waitForPendingConnections: () => Promise.resolve(),
+		};
+		const { pendingNamespaces, catalog } = buildCodemodeSnapshot({ ...session, mcpManager: manager } as never);
+		expect(pendingNamespaces).toEqual([{ name: "foo_bar", servers: ["foo.bar", "foo_bar"] }]);
+		expect(catalog.namespaces).toEqual([
+			{
+				name: "foo_bar",
+				description: "MCP server foo.bar, foo_bar (connecting)",
+				aliases: ["foo.bar", "foo_bar"],
 				pending: true,
 			},
 		]);
@@ -520,21 +760,29 @@ return out.join(" | ");`,
 		expect(
 			codemodeOnlyHiddenNames(
 				selected.map(name => ({ name })),
-				false,
+				{ only: false, planModeEnabled: false },
 			).size,
 		).toBe(0);
 		// only without codemode selected: nothing hidden (the setting only applies while codemode is on).
 		expect(
 			codemodeOnlyHiddenNames(
 				selected.filter(name => name !== "codemode").map(name => ({ name })),
-				true,
+				{ only: true, planModeEnabled: false },
 			).size,
 		).toBe(0);
 		const hidden = codemodeOnlyHiddenNames(
 			selected.map(name => ({ name })),
-			true,
+			{ only: true, planModeEnabled: false },
 		);
 		expect([...hidden].sort()).toEqual(["glob", "mcp__github_list", "read"]);
+	});
+
+	it("keeps write and edit top-level while planning under codemode: only, and drops the exception on plan exit", () => {
+		const selected = ["codemode", "read", "write", "edit", "glob"].map(name => ({ name }));
+		const planning = codemodeOnlyHiddenNames(selected, { only: true, planModeEnabled: true });
+		expect([...planning].sort()).toEqual(["glob", "read"]);
+		const afterExit = codemodeOnlyHiddenNames(selected, { only: true, planModeEnabled: false });
+		expect([...afterExit].sort()).toEqual(["edit", "glob", "read", "write"]);
 	});
 
 	it("exposes the codemode tool class with its session catalog description", () => {
@@ -544,5 +792,37 @@ return out.join(" | ");`,
 		expect(codemode.loadMode).toBe("essential");
 		expect(codemode.description).toContain("tools.<name>");
 		expect(codemode.description).toContain("read");
+	});
+
+	it("freezes the provider description on the advertised snapshot while doc topics stay live", () => {
+		const registry = new Map<string, AgentTool>();
+		const read = tool("read", () => text(""), "read tool");
+		registry.set(read.name, read);
+		const { session: base } = sessionWith([]);
+		// PromptSurface commits one snapshot; the provider description reads that committed value.
+		const advertised = buildCodemodeSnapshot({
+			...base,
+			getToolByName: (name: string) => registry.get(name),
+			getEvalBridgeToolNames: () => [...registry.keys()],
+		} as never);
+		const session: ToolSession = {
+			...base,
+			getToolByName: name => registry.get(name),
+			getToolForEvalBridge: name => registry.get(name),
+			getEvalBridgeToolNames: () => [...registry.keys()],
+			getAdvertisedEvalToolNames: () => [...registry.keys()],
+			getAdvertisedCodemodeSnapshot: () => advertised,
+		};
+		const codemode = new CodemodeTool(session);
+		const rendered = codemode.description;
+		expect(rendered).toContain("read");
+		// A tool enabled after the description was rendered stays out of the frozen text...
+		const late = tool("late", () => text("late"), "late tool");
+		registry.set(late.name, late);
+		expect(codemode.description).toBe(rendered);
+		expect(codemode.description).not.toContain("late");
+		// ...while `help://codemode/tools` reflects the live catalog.
+		expect(codemode.docTopics().tools).toContain("late");
+		expect(codemode.docTopics().overview).toContain("codemode");
 	});
 });

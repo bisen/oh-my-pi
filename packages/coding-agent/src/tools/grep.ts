@@ -1,4 +1,4 @@
-import type { GrepToolDetails } from "./details/grep";
+import { grepStructuredContent, type GrepToolDetails } from "./details/grep";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1154,7 +1154,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					const text = [noMatchText, ignoredNote, warningNote].filter(Boolean).join("\n");
 					// Zero matches is useless regardless of warnings: by the time
 					// compaction runs, the follow-up call has already corrected course.
-					return toolResult(details).text(text).useless().done();
+					return toolResult(details).text(text).structuredContent(grepStructuredContent(details)).useless().done();
 				}
 				const outputLines: string[] = [];
 				let linesTruncated = false;
@@ -1391,7 +1391,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				if (truncation.truncated) {
 					resultBuilder.truncation(truncation, { direction: "head" });
 				}
-				return resultBuilder.done();
+				return resultBuilder.structuredContent(grepStructuredContent(details)).done();
 			} finally {
 				await cleanupArchiveScratch();
 			}

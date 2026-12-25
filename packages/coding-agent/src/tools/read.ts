@@ -1,4 +1,4 @@
-import { isReadableUrlPath, type ReadToolDetails } from "./details/read";
+import { isReadableUrlPath, readStructuredContent, type ReadToolDetails } from "./details/read";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { notebookToEditableText } from "@oh-my-pi/pi-natives";
@@ -2501,6 +2501,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const displayTarget = InternalUrlRouter.instance().locateSync(effectiveParams.path);
 		if (displayTarget && result.details) result.details.displayTarget = displayTarget;
 		if (!programmatic) appendRepeatReadHint(this.session, effectiveParams.path, result);
+		// Tool-owned programmatic contract, attached once at the outer boundary so it covers every
+		// read kind (filesystem, in-memory, delimited, archive, JSON, SQLite, internal-URL,
+		// directory, media) after all inner shaping and wrapper metadata have settled.
+		const structured = readStructuredContent(result);
+		if (structured && result.details) result.details.structuredContent = structured;
 		return result;
 	}
 

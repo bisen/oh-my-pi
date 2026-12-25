@@ -209,6 +209,8 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestTinyTitleWorker();
 		await smokeTestSttWorker();
 		await smokeTestJsEvalWorker();
+		const { smokeTestCodemodeWorker } = await import("./codemode/smoke");
+		await smokeTestCodemodeWorker();
 		const { smokeTestComputerWorker } = await import("./tools/computer/supervisor");
 		await smokeTestComputerWorker();
 		await smokeTestTtsWorker();

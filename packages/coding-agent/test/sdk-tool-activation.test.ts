@@ -33,6 +33,7 @@ import { cfgExternalThinking } from "@oh-my-pi/pi-coding-agent/session/settings"
 import { cfgTaskMaxRecursionDepth } from "@oh-my-pi/pi-coding-agent/task/settings";
 import {
 	cfgFindEnabled,
+	cfgGlobEnabled,
 	cfgSecurityEnabled,
 	cfgSpeechgenEnabled,
 	cfgToolsCommands,
@@ -1500,5 +1501,38 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		await session.reconcileBuiltinTools();
 		expect(session.getAllToolNames()).not.toContain("find");
 		expect(promptText(session)).not.toContain("Behavior search → `find`.");
+	});
+
+	it("produces the same mount set and transport from the initial partition and a later apply", async () => {
+		const settings = Settings.isolated({ "tools.commands": true, "tools.codemode": "on" });
+		const session = await open({ settings });
+		const initialMounted = [...mountedNames(session)].sort();
+		const initialActive = [...session.getActiveToolNames()].sort();
+		expect(initialMounted.length).toBeGreaterThan(0);
+		expect(initialMounted).toContain("ast_edit");
+		// Re-applying the same enabled set must not move any tool between layers: initial and
+		// apply share `partitionToolPresentation`, so the effective transport matches.
+		await session.setActiveToolsByName(session.getEnabledToolNames());
+		expect([...mountedNames(session)].sort()).toEqual(initialMounted);
+		expect([...session.getActiveToolNames()].sort()).toEqual(initialActive);
+		expect([...session.getEnabledToolNames()].sort()).toEqual(
+			[...initialActive, ...initialMounted, ...session.getEvalBoundToolNames()].sort(),
+		);
+	});
+
+	it("keeps an explicitly requested codemode through a later settings refresh while tools.codemode is off", async () => {
+		const settings = Settings.isolated({ "tools.commands": false, "tools.codemode": "off" });
+		const session = await open({ settings, toolNames: ["read", "codemode"] });
+		expect(session.getActiveToolNames()).toContain("codemode");
+		// A gating setting change re-runs the shared built-in plan; the explicit request survives.
+		cfgGlobEnabled.override(settings, true);
+		await session.reconcileBuiltinTools();
+		expect(session.getAllToolNames()).toContain("codemode");
+		expect(session.getActiveToolNames()).toContain("codemode");
+		// A restricted explicit list keeps it too.
+		const restricted = await open({ settings, toolNames: ["codemode"] });
+		expect(restricted.getActiveToolNames()).toContain("codemode");
+		await restricted.reconcileBuiltinTools();
+		expect(restricted.getActiveToolNames()).toContain("codemode");
 	});
 });

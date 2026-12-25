@@ -32,7 +32,7 @@ export interface BashToolDetails {
 	wallTimeMs?: number;
 	/** False when no wall-time footer was emitted; absent on older results. */
 	wallTimeNoticeEmitted?: boolean;
-	/** Exit code of a command that ran to completion but failed (non-zero). */
+	/** Exit code of a command that ran to completion (0 included); unset when it has no status (timeout, background start). */
 	exitCode?: number;
 	/** True when the command was killed by its timeout deadline (not a failure). */
 	timedOut?: boolean;
@@ -84,6 +84,18 @@ export interface BashToolDetails {
 		jobId: string;
 		type: "bash";
 	};
+	/** Tool-owned programmatic result, attached at the outer execute boundary. */
+	structuredContent?: BashStructuredContent;
+}
+
+/** Tool-owned programmatic bash result (`details.structuredContent`), the contract codemode/eval read. */
+export interface BashStructuredContent {
+	/** The final model-facing output text: text blocks joined with `\n`. */
+	output: string;
+	/** Exit code of a command that ran to completion; `null` when no exit status exists (background start, timeout). */
+	exit_code: number | null;
+	/** True when the run was killed by its timeout deadline. */
+	timed_out: boolean;
 }
 
 function formatWallTimeSeconds(wallTimeMs: number): string {

@@ -1,4 +1,6 @@
+import type { TextContent } from "@oh-my-pi/pi-ai";
 import {
+	type BashStructuredContent,
 	type BashToolDetails,
 	formatBackgroundNotice,
 	formatWallTimeNotice,
@@ -1471,9 +1473,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (wallTimeMs !== undefined) {
 			details.wallTimeMs = wallTimeMs;
 		}
-		if (failedExit) {
-			details.exitCode = exitCode;
-		}
 		if (outputIncomplete) details.outputIncomplete = true;
 		if (options.toolCommands?.length) details.toolCommands = [...options.toolCommands];
 		if (options.access) Object.assign(details, await options.access.details(options.toolCommands));
@@ -1517,6 +1516,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		// Non-timeout cancellations and missing exit status still propagate as thrown errors.
 		this.#throwIfUnfinished(result, timeoutSec, outputText);
+		// The command ran to completion: record its real exit status (0 included) so the programmatic
+		// contract's `exit_code` distinguishes a zero exit from "no exit status yet" (timeout,
+		// background start), which stays unset.
+		if (exitCode !== undefined) {
+			details.exitCode = exitCode;
+		}
 		await invalidateGithubCacheForBashResult(options.command, options.cwd, result);
 
 		// No-op for already-bounded output; see `inlineCap` above.
@@ -1968,7 +1973,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			onUpdate && (update => onUpdate({ ...update, details: stamp(update.details) })),
 			ctx,
 		);
-		return { ...result, details: stamp(result.details) };
+		const details = stamp(result.details) ?? {};
+		// Tool-owned programmatic contract: the final text, the real exit status (null when the
+		// command has none yet, e.g. a background start or a timeout), and the timeout flag.
+		const output = (result.content ?? [])
+			.filter((block): block is TextContent => block.type === "text")
+			.map(block => block.text)
+			.join("\n");
+		const structured: BashStructuredContent = {
+			output,
+			exit_code: details.exitCode ?? null,
+			timed_out: details.timedOut === true,
+		};
+		return { ...result, details: { ...details, structuredContent: structured } };
 	}
 
 	async #execute(

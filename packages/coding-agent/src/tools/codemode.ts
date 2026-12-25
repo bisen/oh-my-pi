@@ -9,12 +9,17 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import { codemodeDescription } from "../codemode/catalog";
+import codemodeGuide from "../prompts/tools/codemode.md" with { type: "text" };
 import {
+	buildCodemodeSnapshot,
 	CODEMODE_TOOL_NAME,
-	codemodeDescription,
 	executeCodemode,
 	type CodemodeToolDetails,
+	resolveCodemodeDeadline,
+	resolveCodemodeMaxToolCalls,
 } from "../codemode/runtime";
+import { cfgToolsMaxTimeout } from "./settings";
 import type { ToolSession } from ".";
 
 const codemodeSchema = type({
@@ -46,9 +51,28 @@ export class CodemodeTool implements AgentTool<typeof codemodeSchema, CodemodeTo
 		return "Run JavaScript in a sandbox that calls other tools; only the script's output reaches the context";
 	}
 
-	/** The script environment plus the live `codemode` tool section for this session. */
+	/**
+	 * The script environment plus the catalog the prompt surface committed: the advertised
+	 * snapshot, never a live recomputation, so an already-rendered description stays byte-stable
+	 * when tools arrive later. The policy (deadline, ceiling, call budget) is the session's.
+	 */
 	get description(): string {
-		return this.session ? codemodeDescription(this.session) : codemodeDescription(undefined);
+		const session = this.session;
+		const snapshot = session?.getAdvertisedCodemodeSnapshot?.();
+		return codemodeDescription(snapshot, {
+			defaultSec: resolveCodemodeDeadline(session, undefined).deadlineMs / 1000,
+			maxTimeout: session ? cfgToolsMaxTimeout.get(session.settings) : undefined,
+			maxToolCalls: resolveCodemodeMaxToolCalls(session),
+		});
+	}
+
+	/**
+	 * `help://codemode/<topic>` docs follow the live catalog, unlike the frozen provider
+	 * description: a tool enabled mid-session is readable at once.
+	 */
+	docTopics(): Record<string, string> {
+		const snapshot = this.session ? buildCodemodeSnapshot(this.session) : undefined;
+		return { overview: codemodeGuide, ...(snapshot?.section ? { tools: snapshot.section } : {}) };
 	}
 
 	constructor(private readonly session?: ToolSession) {}

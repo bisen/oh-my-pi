@@ -1,4 +1,4 @@
-import { type GlobToolDetails, globSearchPath } from "./details/glob";
+import { type GlobToolDetails, globSearchPath, globStructuredContent } from "./details/glob";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import * as fs from "node:fs";
 import { type } from "@oh-my-pi/omptype";
@@ -372,7 +372,11 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					if (missingPathsNote) parts.push(missingPathsNote);
 					// Zero results is useless regardless of notices: the follow-up
 					// call has already corrected course by the time compaction runs.
-					return toolResult(details).text(parts.join("\n")).useless().done();
+					return toolResult(details)
+						.text(parts.join("\n"))
+						.structuredContent(globStructuredContent(details))
+						.useless()
+						.done();
 				}
 
 				const listLimit = applyListLimit(files, { limit: effectiveLimit });
@@ -416,7 +420,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					resultBuilder.truncation(truncation, { direction: "head" });
 				}
 
-				return resultBuilder.done();
+				return resultBuilder.structuredContent(globStructuredContent(details)).done();
 			};
 
 			// Walk each user path as its own root and run the globs concurrently.

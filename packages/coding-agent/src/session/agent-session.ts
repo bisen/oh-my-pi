@@ -211,6 +211,7 @@ import { releaseAgentHandles } from "../eval/agent-bridge";
 import { releaseCompletionHandles } from "../eval/completion-bridge";
 import { releaseJudgmentBatches } from "../eval/judgment-batch-bridge";
 import { type MentionablePrelude, mentionedPrelude, switchPrelude } from "../eval/mentionable-preludes";
+import type { CodemodeCatalogSnapshot } from "../codemode/catalog";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import { livePythonKernelsOwnedBy, type PythonResult } from "../eval/py/executor";
 import { PythonMemoryGuard } from "../eval/py/memory-guard";
@@ -3510,9 +3511,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getMcpServerInstructions: config.getMcpServerInstructions,
 			bindsMcpToEval: config.bindsMcpToEval,
 			codemodeOnly: config.codemodeOnly,
-			codemodeHiddenToolNames: config.codemodeHiddenToolNames,
+			codemodeSnapshot: config.codemodeSnapshot,
 			mcpNamespaceThreshold: config.mcpNamespaceThreshold,
-			evalBoundToolNames: config.evalBoundToolNames,
+			initialPresentation: config.initialPresentation,
 			toolCommands: config.toolCommands,
 			setActiveToolNames: config.setActiveToolNames,
 			baseSystemPrompt: this.agent.state.systemPrompt,
@@ -9789,6 +9790,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Eval tool names frozen into the provider-visible eval description (see {@link SessionTools.advertisedEvalToolNames}). */
 	getAdvertisedEvalToolNames(): readonly string[] {
 		return this.#tools.advertisedEvalToolNames;
+	}
+
+	/** The codemode catalog frozen into the provider-visible codemode description (see {@link SessionTools.advertisedCodemodeSnapshot}). */
+	getAdvertisedCodemodeSnapshot(): CodemodeCatalogSnapshot | undefined {
+		return this.#tools.advertisedCodemodeSnapshot;
 	}
 
 	/** Whether a registry entry came from a built-in factory. */
