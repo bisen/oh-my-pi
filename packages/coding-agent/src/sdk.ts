@@ -3141,6 +3141,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			hasWakeAfterTurn: () => session?.hasWakeAfterTurn() ?? false,
 			getToolByName: name => session?.getToolByName(name),
 			getToolForEvalBridge: name => session?.getToolForEvalBridge(name),
+			recordBridgedToolResult: (name, result) => session?.recordBridgedToolResult(name, result),
 			getAdvertisedEvalToolNames: () => session?.getAdvertisedEvalToolNames() ?? [],
 			agentRegistry,
 			// The global lifecycle releases through AgentRegistry.global(); wiring it

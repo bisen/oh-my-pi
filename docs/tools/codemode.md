@@ -1,0 +1,29 @@
+# codemode
+
+> Run one JavaScript script in a sandboxed QuickJS/WASM VM where the only capability is calling tools. Only the script's output reaches the model.
+
+## Source
+
+- Tool class and schema: `packages/coding-agent/src/tools/codemode.ts`
+- Sandbox, catalog, and nested dispatch: `packages/coding-agent/src/codemode/runtime.ts`
+- Worker entry: `packages/coding-agent/src/codemode/worker-entry.ts`
+- Settings: `tools.codemode` (boolean, default off), `packages/coding-agent/src/tools/settings.ts`
+
+## Behavior
+
+- The input is the raw body of an async function (`code`). No code fence, no JSON wrapper.
+- Scripts call tools as `await tools.<name>(args)`, use `ALL_TOOLS`, `text()`, `image()`, `exit()`, `store(key, value)` / `load(key)`, and `console.*`.
+- Nested calls run through the same bridge as `eval` `tool.*`: argument validation, the approval gate (`tools.approvalMode`, `tools.approval.<tool>`), extension `tool_call` hooks, and ACP permission all apply exactly as for a direct call. A denial rejects the promise inside the script.
+- Structured tools resolve to data in scripts: `read` → `{ text, truncated, nextOffset? }`, `grep` → `{ matches, count, files, truncated }`, `glob` → `{ files, count, truncated }`, `bash` → `{ output, exit_code, timed_out }`, and MCP tools to `structuredContent` when the server returns one. Every other tool resolves to its text.
+- Nested results never enter the transcript. Only `text()`, `console.*`, `image()` and the returned value are returned to the model.
+- `store()` writes persist as `codemode-store` custom entries on the session branch; each branch sees its own values.
+- The sandbox has no `process`, `require`, `fs`, `fetch`, `Bun`, `WebAssembly` or timers. Timeout, memory (`256 MiB` heap), and abort end the script; the session keeps running.
+- Nested `task` usage is aggregated onto the outer result so `/session` stats count it once.
+
+## Options
+
+The first line may be `// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}`.
+
+## Settings
+
+`tools.codemode: true` adds `codemode` beside the direct tools (default off).

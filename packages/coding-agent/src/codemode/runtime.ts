@@ -1,0 +1,627 @@
+/**
+ * The QuickJS sandbox behind the `codemode` tool.
+ *
+ * Scripts run in `@earendil-works/pi-codemode` (`CodemodeSandbox`): one worker thread and one
+ * fresh QuickJS VM per execution, with no fs, network, `Bun`, `process`, `require` or timers —
+ * the only capability is calling the tools injected here. Each nested tool call crosses back to
+ * the host as JSON and runs through the same `callSessionTool` path as an `eval` cell: argument
+ * validation, the approval wrapper, extension `tool_call` hooks, ACP permission, and todo
+ * persistence all apply exactly as for a direct call. Only the script's output reaches the model.
+ */
+import { Worker } from "node:worker_threads";
+import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import { isRecord, workerHostEntry } from "@oh-my-pi/pi-utils";
+import {
+	CodemodeSandboxBase,
+	type CodemodeError,
+	type CodemodeOutputItem,
+	type CodemodeResult,
+	type CodemodeTool,
+	loadQuickJSWasm,
+	parseCodemodeSource,
+} from "@earendil-works/pi-codemode";
+import type { HostToWorkerMessage, VmStartData } from "@earendil-works/pi-codemode/portable";
+import { CODEMODE_WORKER_ARG } from "../cli/worker-selectors";
+import {
+	CODEMODE_DESCRIPTION,
+	codemodeSection,
+	type DiscoveryCatalog,
+	type DiscoveryNamespace,
+	type DiscoveryTool,
+	discover,
+	DISCOVERY_GLOBALS,
+} from "@earendil-works/pi-codemode/discovery";
+import { renderToolSample } from "@earendil-works/pi-codemode/declarations";
+import { callSessionTool } from "../eval/js/tool-bridge";
+import { groupMCPNamespaces } from "../mcp/eval-namespaces";
+import type { ToolSession } from "../tools";
+import type { OutputMeta } from "../tools/output-meta-format";
+import { embeddedQuickJSWasmPath } from "./embedded-wasm";
+
+/** Name the model calls the tool by. */
+export const CODEMODE_TOOL_NAME = "codemode";
+
+/** Custom entry type holding one script's `store()` writes; each branch sees its own values. */
+export const CODEMODE_STORE_ENTRY_TYPE = "codemode-store";
+
+/** Heap limit for one VM. A runaway script fails with `InternalError: out of memory` instead of taking the session down. */
+const CODEMODE_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
+
+/** Shared across sessions: one script per slot; a cancelled worker still exiting holds its slot. */
+const DEFAULT_MAX_CODEMODE_WORKERS = 2;
+const CODEMODE_WORKER_WAIT_MS = 60_000;
+let activeCodemodeWorkers = 0;
+const codemodeWorkerWaiters: (() => void)[] = [];
+
+function admitCodemodeWorkers(): void {
+	while (codemodeWorkerWaiters.length > 0 && activeCodemodeWorkers < maxCodemodeWorkers()) {
+		activeCodemodeWorkers++;
+		codemodeWorkerWaiters.shift()?.();
+	}
+}
+
+function maxCodemodeWorkers(): number {
+	const value = Number(process.env.PI_CODEMODE_MAX_WORKERS);
+	return Number.isInteger(value) && value > 0 ? value : DEFAULT_MAX_CODEMODE_WORKERS;
+}
+
+function releaseCodemodeWorker(): void {
+	activeCodemodeWorkers--;
+	admitCodemodeWorkers();
+}
+
+/** Reserve one worker slot, waiting in arrival order while all are taken. */
+function reserveCodemodeWorker(
+	signal: AbortSignal | undefined,
+	timeoutMs: number,
+): Promise<"reserved" | "aborted" | "timeout"> {
+	if (signal?.aborted) return Promise.resolve("aborted");
+	const { promise, resolve } = Promise.withResolvers<"reserved" | "aborted" | "timeout">();
+	const settle = (outcome: "reserved" | "aborted" | "timeout") => {
+		clearTimeout(timer);
+		signal?.removeEventListener("abort", onAbort);
+		const index = codemodeWorkerWaiters.indexOf(grant);
+		if (index >= 0) codemodeWorkerWaiters.splice(index, 1);
+		resolve(outcome);
+	};
+	const grant = () => settle("reserved");
+	const onAbort = () => settle("aborted");
+	const timer = setTimeout(() => settle("timeout"), timeoutMs);
+	codemodeWorkerWaiters.push(grant);
+	signal?.addEventListener("abort", onAbort, { once: true });
+	admitCodemodeWorkers();
+	return promise;
+}
+
+/** A script's `store()` writes as persisted on the branch. */
+export interface CodemodeStoreEntryData {
+	set: Record<string, unknown>;
+	delete: string[];
+}
+
+function isStoreEntryData(data: unknown): data is CodemodeStoreEntryData {
+	return (
+		isRecord(data) &&
+		isRecord(data.set) &&
+		Array.isArray(data.delete) &&
+		data.delete.every(key => typeof key === "string")
+	);
+}
+
+/** Values of `load()`: the `codemode-store` entries on the branch, applied from the root. */
+export function readCodemodeStore(
+	branch: readonly { type: string; customType?: string; data?: unknown }[],
+): Record<string, unknown> {
+	const store = new Map<string, unknown>();
+	for (const entry of branch) {
+		if (entry.type !== "custom" || entry.customType !== CODEMODE_STORE_ENTRY_TYPE || !isStoreEntryData(entry.data)) {
+			continue;
+		}
+		for (const key of entry.data.delete) store.delete(key);
+		for (const [key, value] of Object.entries(entry.data.set)) store.set(key, value);
+	}
+	return Object.fromEntries(store);
+}
+
+/** One nested call a script made, as the outer result's details report it. */
+export interface CodemodeNestedCall {
+	/** Tool call id of the nested call, `<codemode call id>/<n>`. */
+	id: string;
+	name: string;
+	/** Compact JSON of the arguments, truncated for display. */
+	args: string;
+	status: "running" | "ok" | "error" | "cancelled";
+	durationMs?: number;
+	/** Error text, truncated for display. */
+	error?: string;
+	/** Usage of a nested `task` call, so session stats count it once. */
+	usage?: unknown;
+}
+
+export interface CodemodeToolDetails {
+	calls: CodemodeNestedCall[];
+	/** Aggregated usage of nested `task` calls; also read by session stats. */
+	usage?: unknown;
+	/** Output metadata when the outer result was spilled/truncated. */
+	meta?: OutputMeta;
+}
+
+const ARGS_PREVIEW_CHARS = 200;
+const ERROR_PREVIEW_CHARS = 500;
+
+function previewArgs(args: unknown): string {
+	if (args === undefined) return "";
+	try {
+		const json = JSON.stringify(args) ?? "";
+		return json.length > ARGS_PREVIEW_CHARS ? `${json.slice(0, ARGS_PREVIEW_CHARS - 3)}...` : json;
+	} catch {
+		return "";
+	}
+}
+
+function textOf(result: AgentToolResult<unknown>): string {
+	return (result.content ?? [])
+		.filter((block): block is TextContent => block.type === "text")
+		.map(block => block.text)
+		.join("\n");
+}
+
+function valueText(value: unknown): string {
+	return typeof value === "string" ? value : (JSON.stringify(value) ?? String(value));
+}
+
+/** Lay out the script's output so the model can tell items apart. */
+function formatOutput(output: readonly CodemodeOutputItem[]): (TextContent | ImageContent)[] {
+	const total = output.filter(item => item.type === "text" && !item.console).length;
+	const items: (TextContent | ImageContent)[] = [];
+	const consoleLines: string[] = [];
+	let index = 0;
+	for (const item of output) {
+		if (item.type === "image") {
+			items.push({ type: "image", data: item.data, mimeType: item.mimeType });
+		} else if (item.console) {
+			consoleLines.push(item.text);
+		} else {
+			index++;
+			items.push({ type: "text", text: total > 1 ? `==> text ${index}/${total} <==\n${item.text}` : item.text });
+		}
+	}
+	if (consoleLines.length > 0) {
+		items.push({ type: "text", text: `<console_output>\n${consoleLines.join("\n")}\n</console_output>` });
+	}
+	return items;
+}
+
+/** Join adjacent text items into one, each part starting on its own line. */
+function joinAdjacentText(items: (TextContent | ImageContent)[]): (TextContent | ImageContent)[] {
+	const joined: (TextContent | ImageContent)[] = [];
+	let parts: string[] = [];
+	let lastPart = "";
+	const flush = () => {
+		if (parts.length > 0) joined.push({ type: "text", text: parts.join("") });
+		parts = [];
+		lastPart = "";
+	};
+	for (const item of items) {
+		if (item.type !== "text") {
+			flush();
+			joined.push(item);
+			continue;
+		}
+		if (lastPart !== "" && !lastPart.endsWith("\n")) {
+			parts.push("\n");
+			lastPart = "\n";
+		}
+		parts.push(item.text);
+		if (item.text !== "") lastPart = item.text;
+	}
+	flush();
+	return joined;
+}
+
+function formatError(result: Extract<CodemodeResult, { ok: false }>, calls: readonly CodemodeNestedCall[]): string {
+	const { error } = result;
+	const head =
+		error.kind === "script"
+			? (error.stack ?? `${error.name ?? "Error"}: ${error.message}`)
+			: error.kind === "timeout"
+				? `Script timed out: ${error.message}`
+				: error.kind === "aborted"
+					? `Script aborted: ${error.message}`
+					: `Script sandbox failed: ${error.message}`;
+	const summary =
+		calls.length === 0
+			? "No tool calls were made."
+			: `Tool calls made before the failure (they are not undone): ${calls.map(call => `${call.name} (${call.status})`).join(", ")}`;
+	return `${head}\n\n${summary}`;
+}
+
+/** The wasm: the build-embedded copy in a compiled binary, else the installed `quickjs-wasi` package file. */
+function codemodeWasm(): Promise<object> {
+	return loadQuickJSWasm(embeddedQuickJSWasmPath ?? undefined);
+}
+
+/** Callbacks a launcher uses to report what its VM does (mirrors pi-codemode's internal launcher contract). */
+interface CodemodeVmEvents {
+	message(message: unknown): void;
+	failure(error: CodemodeError): void;
+}
+
+/** The host's handle on a running VM. */
+interface CodemodeVmChannel {
+	post(message: HostToWorkerMessage): void;
+	stop(): Promise<void>;
+}
+
+/**
+ * One worker thread and one QuickJS VM per execution. The self-dispatching CLI host (`omp`) is
+ * re-entered with the `__omp_worker_codemode` argv selector so the compiled binary and npm bundle
+ * embed the worker entry; a source checkout or SDK import loads `worker-entry.ts` directly.
+ */
+function codemodeLauncher(options: {
+	acquireWorker?: () => () => void;
+}): (data: VmStartData, events: CodemodeVmEvents) => Promise<CodemodeVmChannel> {
+	return async (data, events) => {
+		const wasm = await codemodeWasm();
+		const interrupt = new SharedArrayBuffer(4);
+		const workerData = { ...data, wasm, interrupt };
+		const releaseWorker = options.acquireWorker?.();
+		const host = workerHostEntry();
+		let worker: Worker;
+		try {
+			worker = host
+				? new Worker(host, { argv: [CODEMODE_WORKER_ARG], workerData })
+				: new Worker(new URL("./worker-entry.ts", import.meta.url), { workerData });
+		} catch (error) {
+			releaseWorker?.();
+			throw error;
+		}
+		if (releaseWorker) worker.once("exit", releaseWorker);
+		worker.on("message", (message: unknown) => events.message(message));
+		worker.on("error", (error: Error) => {
+			events.failure({
+				kind: "sandbox",
+				name: error.name,
+				message: error.message,
+			});
+		});
+		worker.on("exit", (code: number) => {
+			events.failure({ kind: "sandbox", message: `Worker exited with code ${code} before the script settled` });
+		});
+		return {
+			post: message => worker.postMessage(message),
+			stop: async () => {
+				// Bun's terminate() cannot stop a thread spinning in wasm: set the interrupt flag the VM polls first.
+				Atomics.store(new Int32Array(interrupt), 0, 1);
+				void worker.terminate().catch(() => undefined);
+				worker.unref();
+			},
+		};
+	};
+}
+
+/** One tool as scripts see it: its declaration and the name scripts call it by. */
+export interface CodemodeCallable {
+	tool: AgentTool;
+	description: string;
+}
+
+/** The tools a script may call, minus `codemode` itself. */
+export function collectCodemodeCallables(session: ToolSession): CodemodeCallable[] {
+	const names = session.getAdvertisedEvalToolNames?.() ?? [];
+	const callables: CodemodeCallable[] = [];
+	for (const name of names) {
+		if (name === CODEMODE_TOOL_NAME) continue;
+		const tool = session.getToolForEvalBridge?.(name) ?? session.getToolByName?.(name);
+		if (!tool) continue;
+		callables.push({ tool, description: tool.description });
+	}
+	return callables;
+}
+
+/** The discovery catalog, prompt section, and per-tool declaration samples for a session. */
+export function buildCodemodeCatalog(callables: readonly CodemodeCallable[]): {
+	catalog: DiscoveryCatalog;
+	section: string | undefined;
+	declarations: Map<string, string>;
+} {
+	const tools = callables.map(entry => entry.tool);
+	const namespaces = groupMCPNamespaces(tools, { taken: new Set(), groupAbove: 0 });
+	const namespaceOf = new Map<string, string>();
+	for (const namespace of namespaces) {
+		for (const method of namespace.methods) namespaceOf.set(method.tool.name, namespace.name);
+		for (const group of namespace.groups) {
+			for (const method of group.methods) namespaceOf.set(method.tool.name, namespace.name);
+		}
+	}
+	const discoveryTools: DiscoveryTool[] = callables.map(({ tool, description }) => ({
+		name: tool.name,
+		description,
+		inputSchema: tool.parameters as never,
+		namespace: namespaceOf.get(tool.name),
+	}));
+	const discoveryNamespaces: DiscoveryNamespace[] = namespaces.map(namespace => ({
+		name: namespace.name,
+		description: `MCP server ${namespace.servers.join(", ")}`,
+		aliases: namespace.servers,
+	}));
+	const catalog: DiscoveryCatalog = { tools: discoveryTools, namespaces: discoveryNamespaces };
+	const declarations = new Map(discoveryTools.map(tool => [tool.name, renderToolSample(tool)] as const));
+	// ~1200 tokens of declarations in the prompt; the rest stay one-line names plus `api()` on demand.
+	const section = codemodeSection(catalog, 1200);
+	return { catalog, section, declarations };
+}
+
+/** The tool description: pi-codemode's fixed description plus the live tool section. */
+export function codemodeDescription(session: ToolSession | undefined): string {
+	const section = session ? buildCodemodeCatalog(collectCodemodeCallables(session)).section : undefined;
+	const parts = [CODEMODE_DESCRIPTION];
+	if (section) parts.push(`## codemode\n\n${section}`);
+	return parts.join("\n\n");
+}
+
+/**
+ * What a nested call resolves to inside the script: structured data for the built-in tools and
+ * MCP `structuredContent`, else the result's text. A failure rejects the script's promise.
+ */
+function structuredValue(toolName: string, details: Record<string, unknown> | undefined, text: string): unknown {
+	if (!details) return undefined;
+	if (details.structuredContent !== undefined) return details.structuredContent;
+	switch (toolName) {
+		case "glob":
+			return Array.isArray(details.files)
+				? {
+						files: details.files,
+						count: details.fileCount ?? details.files.length,
+						truncated: details.truncated === true,
+					}
+				: undefined;
+		case "grep":
+			return typeof details.matchCount === "number"
+				? {
+						matches: details.fileMatches ?? [],
+						count: details.matchCount,
+						files: details.files ?? [],
+						truncated: details.truncated === true || details.linesTruncated === true,
+					}
+				: undefined;
+		case "bash":
+			return typeof details.exitCode === "number"
+				? { output: text, exit_code: details.exitCode, timed_out: details.timedOut === true }
+				: undefined;
+		case "read": {
+			const truncation = isRecord(details.truncation) ? details.truncation : undefined;
+			const meta = isRecord(details.meta) ? details.meta : undefined;
+			const metaTruncation = meta && isRecord(meta.truncation) ? meta.truncation : undefined;
+			const truncated = truncation?.truncated === true || metaTruncation !== undefined;
+			const nextOffset =
+				typeof metaTruncation?.nextOffset === "number"
+					? metaTruncation.nextOffset
+					: truncated && typeof truncation?.totalLines === "number" && typeof truncation.outputLines === "number"
+						? truncation.outputLines + 1
+						: undefined;
+			return { text, truncated, ...(nextOffset !== undefined ? { nextOffset } : {}) };
+		}
+		default:
+			return undefined;
+	}
+}
+
+/** Sum the usage of nested `task` calls into one object for session stats. */
+function combineCallUsages(calls: readonly CodemodeNestedCall[]): Record<string, unknown> | undefined {
+	let total: Record<string, unknown> | undefined;
+	for (const call of calls) {
+		if (!isRecord(call.usage)) continue;
+		const usage = call.usage;
+		if (!total) {
+			total = { ...usage, cost: isRecord(usage.cost) ? { ...usage.cost } : usage.cost };
+			continue;
+		}
+		for (const key of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"]) {
+			const value = usage[key];
+			if (typeof value === "number")
+				total[key] = (typeof total[key] === "number" ? (total[key] as number) : 0) + value;
+		}
+		const totalCost = isRecord(total.cost) ? total.cost : undefined;
+		const callCost = isRecord(usage.cost) ? usage.cost : undefined;
+		if (totalCost && callCost) {
+			for (const key of Object.keys(callCost)) {
+				const value = callCost[key];
+				if (typeof value === "number") {
+					totalCost[key] = (typeof totalCost[key] === "number" ? (totalCost[key] as number) : 0) + value;
+				}
+			}
+		}
+	}
+	return total;
+}
+
+/** Options for one script execution. */
+export interface ExecuteCodemodeOptions {
+	toolCallId: string;
+	code: string;
+	session: ToolSession;
+	signal?: AbortSignal;
+	onUpdate?: AgentToolUpdateCallback<CodemodeToolDetails>;
+}
+
+/** Run one script in a fresh worker + QuickJS VM. */
+export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<AgentToolResult<CodemodeToolDetails>> {
+	const { toolCallId, session, signal, onUpdate } = options;
+	const startedAt = performance.now();
+	let parsed: { code: string; options: { timeoutMs?: number } };
+	try {
+		parsed = parseCodemodeSource(options.code);
+	} catch (error) {
+		return {
+			content: [
+				{
+					type: "text",
+					text: `Script failed\nScript error:\n${error instanceof Error ? error.message : String(error)}`,
+				},
+			],
+			details: { calls: [] },
+			isError: true,
+		};
+	}
+	const { code, options: sourceOptions } = parsed;
+	const calls: CodemodeNestedCall[] = [];
+	const publish = () => onUpdate?.({ content: [], details: { calls: calls.map(call => ({ ...call })) } });
+	publish();
+
+	const callables = collectCodemodeCallables(session);
+	const { catalog, declarations } = buildCodemodeCatalog(callables);
+
+	const deadline = sourceOptions.timeoutMs ?? Number.POSITIVE_INFINITY;
+	const waitStartedAt = performance.now();
+	const admission = await reserveCodemodeWorker(signal, Math.min(deadline, CODEMODE_WORKER_WAIT_MS));
+	const waitedMs = performance.now() - waitStartedAt;
+	if (admission !== "reserved") {
+		const waited = ((performance.now() - startedAt) / 1000).toFixed(1);
+		const reason = signal?.reason;
+		const error =
+			admission === "aborted"
+				? `Script aborted: ${reason instanceof Error ? reason.message : "Execution aborted"}`
+				: deadline <= CODEMODE_WORKER_WAIT_MS
+					? `Script timed out: Execution timed out after ${deadline} ms while waiting for a free codemode worker`
+					: `No codemode worker became free within ${CODEMODE_WORKER_WAIT_MS / 1000} seconds. All ${maxCodemodeWorkers()} workers are held by other scripts. Retry after they finish.`;
+		return {
+			content: [
+				{ type: "text", text: `Script failed\nWall time ${waited} seconds\nOutput:\n` },
+				{ type: "text", text: `Script error:\n${error}\n\nThe script did not start.` },
+			],
+			details: { calls: [] },
+			isError: true,
+		};
+	}
+	let reserved = true;
+
+	const sandboxTools: CodemodeTool[] = callables.map(({ tool }) => ({
+		name: tool.name,
+		description: declarations.get(tool.name),
+		execute: async (args, { signal: callSignal }) => {
+			const record: CodemodeNestedCall = {
+				id: `${toolCallId}/?`,
+				name: tool.name,
+				args: previewArgs(args),
+				status: "running",
+			};
+			calls.push(record);
+			publish();
+			const rowStartedAt = performance.now();
+			try {
+				const value = await callSessionTool(tool.name, args, {
+					session,
+					parentToolCallId: toolCallId,
+					signal: callSignal,
+					cellTimeoutMs: Number.isFinite(deadline) ? deadline : undefined,
+				});
+				record.durationMs = performance.now() - rowStartedAt;
+				const valueRecord: Record<string, unknown> | undefined = isRecord(value) ? value : undefined;
+				if (valueRecord && valueRecord.isError === true) {
+					const message = String(valueRecord.text ?? `Tool "${tool.name}" failed`);
+					record.status = "error";
+					record.error =
+						message.length > ERROR_PREVIEW_CHARS ? `${message.slice(0, ERROR_PREVIEW_CHARS - 3)}...` : message;
+					publish();
+					throw new Error(message);
+				}
+				const details = valueRecord && isRecord(valueRecord.details) ? valueRecord.details : undefined;
+				if (tool.name === "task" && details && details.usage !== undefined) record.usage = details.usage;
+				// A bridged write/edit has no top-level toolResult: let prewalk arm on it at the turn boundary.
+				session.recordBridgedToolResult?.(tool.name, {
+					content: [],
+					details: valueRecord?.details,
+					isError: valueRecord?.isError === true,
+				});
+				record.status = "ok";
+				publish();
+				if (typeof value === "string") {
+					const structured = structuredValue(tool.name, details, value);
+					return structured !== undefined ? structured : value;
+				}
+				const text =
+					valueRecord && typeof valueRecord.text === "string" ? valueRecord.text : textOf(value as never);
+				const structured = structuredValue(tool.name, details, text);
+				return structured !== undefined ? structured : text;
+			} catch (error) {
+				record.durationMs = performance.now() - rowStartedAt;
+				record.status = callSignal.aborted ? "cancelled" : "error";
+				const message = error instanceof Error ? error.message : String(error);
+				record.error =
+					message.length > ERROR_PREVIEW_CHARS ? `${message.slice(0, ERROR_PREVIEW_CHARS - 3)}...` : message;
+				publish();
+				throw error;
+			}
+		},
+	}));
+
+	const discoveryGlobals: CodemodeTool[] = DISCOVERY_GLOBALS.map(name => ({
+		name,
+		spread: true,
+		signature:
+			name === "api"
+				? "(...namesOrQueries: unknown[]): string"
+				: name === "searchTools"
+					? "(query: string, options?: { limit?: number; namespace?: string }): unknown"
+					: name === "describeTool"
+						? "(name: string): string | undefined"
+						: "(name: string): unknown",
+		execute: args => discover(catalog, name, Array.isArray(args) ? args : [args]),
+	}));
+
+	let sandbox: CodemodeSandboxBase | undefined;
+	let result: CodemodeResult;
+	const store = readCodemodeStore(session.sessionManager?.getBranch?.() ?? []);
+	try {
+		sandbox = new CodemodeSandboxBase(
+			{
+				tools: sandboxTools,
+				globals: discoveryGlobals,
+				timeoutMs: Number.isFinite(deadline) ? Math.max(1, Math.round(deadline - waitedMs)) : 300_000,
+				memoryLimitBytes: CODEMODE_MEMORY_LIMIT_BYTES,
+			},
+			codemodeLauncher({
+				acquireWorker: () => {
+					if (!reserved) throw new Error("The script already settled");
+					reserved = false;
+					return releaseCodemodeWorker;
+				},
+			}),
+		);
+		result = await sandbox.execute(code, { signal, store });
+	} finally {
+		await sandbox?.close();
+		if (reserved) {
+			reserved = false;
+			releaseCodemodeWorker();
+		}
+	}
+	for (const call of calls) {
+		if (call.status === "running") call.status = "cancelled";
+	}
+
+	const scriptOutput = [...result.output];
+	if (result.ok) {
+		const { set, delete: deleted } = result.storeWrites;
+		if (Object.keys(set).length > 0 || deleted.length > 0) {
+			session.sessionManager?.appendCustomEntry?.(CODEMODE_STORE_ENTRY_TYPE, { set, delete: deleted });
+		}
+		if (result.value !== undefined) scriptOutput.push({ type: "text", text: valueText(result.value) });
+	}
+	const items = formatOutput(scriptOutput);
+	if (!result.ok) items.push({ type: "text", text: `Script error:\n${formatError(result, calls)}` });
+	const output = joinAdjacentText(items);
+	const wallTime = ((performance.now() - startedAt) / 1000).toFixed(1);
+	const header = `${result.ok ? "Script completed" : "Script failed"}\nWall time ${wallTime} seconds\nOutput:\n`;
+	const taskUsage = combineCallUsages(calls);
+	return {
+		content: [{ type: "text", text: header }, ...output],
+		details: {
+			calls: calls.map(call => ({ ...call })),
+			...(taskUsage ? { usage: taskUsage } : {}),
+		},
+		...(result.ok ? {} : { isError: true }),
+	};
+}

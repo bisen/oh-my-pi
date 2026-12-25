@@ -1502,6 +1502,19 @@ export const cfgToolsCommandInline = register({
 	},
 });
 
+export const cfgToolsCodemode = register({
+	id: "tools.codemode",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "Code Mode",
+		description:
+			"Add the sandboxed `codemode` tool: one JavaScript script calls other tools in a QuickJS VM and only its output reaches the context. Direct tools stay available beside it.",
+	},
+});
+
 export const cfgToolsCommandNotices = register({
 	id: "tools.commandNotices",
 	type: "boolean",
@@ -1576,6 +1589,7 @@ export const cfgBuiltinToolGates = combine({
 	autolearn: cfgAutolearnEnabled,
 	bash: cfgBashEnabled,
 	checkpoint: cfgCheckpointEnabled,
+	codemode: cfgToolsCodemode,
 	contextManagement: cfgCompactionExperimentalContextManagement,
 	debug: cfgDebugEnabled,
 	editMode: cfgEditMode,
@@ -1600,4 +1614,5 @@ export const cfgSessionToolGates = combine({
 	generateImage: cfgGenerateImageEnabled,
 	speechgen: cfgSpeechgenEnabled,
 	toolCommands: cfgToolsCommands,
+	codemode: cfgToolsCodemode,
 });

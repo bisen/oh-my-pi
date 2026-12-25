@@ -1,0 +1,199 @@
+import { describe, expect, it } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
+import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { executeCodemode, readCodemodeStore } from "@oh-my-pi/pi-coding-agent/codemode/runtime";
+import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { CodemodeTool } from "@oh-my-pi/pi-coding-agent/tools/codemode";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+
+const text = (value: string): AgentToolResult<unknown> => ({ content: [{ type: "text", text: value }] });
+
+function tool(
+	name: string,
+	execute: (args: unknown) => Promise<AgentToolResult<unknown>> | AgentToolResult<unknown>,
+	description = `${name} tool`,
+): AgentTool {
+	return {
+		name,
+		label: name,
+		description,
+		parameters: type({}),
+		execute: async (_id: string, args: unknown) => execute(args),
+	} as unknown as AgentTool;
+}
+
+/** An extension runner whose only job is to let `ExtensionToolWrapper` resolve approval from context. */
+function approvalRunner(settings: Settings): ExtensionRunner {
+	return {
+		sessionSettings: settings,
+		hasHandlers: () => false,
+		consumeToolCallEmitted: () => false,
+		hasUI: () => false,
+		hasSessionApproval: () => false,
+		sessionId: "codemode-test",
+		cwd: "/tmp/test",
+		runScoped<T>(fn: () => T): T {
+			return fn();
+		},
+	} as unknown as ExtensionRunner;
+}
+
+function sessionWith(
+	tools: AgentTool[],
+	options: {
+		approvalMode?: string;
+		customEntries?: Array<{ customType: string; data: unknown }>;
+		settings?: Record<string, unknown>;
+	} = {},
+): { session: ToolSession; appended: Array<{ customType: string; data: unknown }> } {
+	const settings = Settings.isolated({ "tools.approvalMode": options.approvalMode ?? "yolo", ...options.settings });
+	const runner = approvalRunner(settings);
+	// Every registry tool is approval-wrapped in a real session; mirror that so nested calls hit the gate.
+	const registry = new Map(tools.map(entry => [entry.name, new ExtensionToolWrapper(entry, runner) as AgentTool]));
+	const appended: Array<{ customType: string; data: unknown }> = [];
+	const customEntries = (options.customEntries ?? []).map(entry => ({ type: "custom", ...entry }));
+	const session: ToolSession = {
+		cwd: "/tmp/test",
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => null,
+		settings,
+		getToolByName: name => registry.get(name),
+		getToolForEvalBridge: name => registry.get(name),
+		getAdvertisedEvalToolNames: () => [...registry.keys()],
+		getToolContext: () =>
+			({
+				settings,
+				hasUI: false,
+			}) as never,
+		sessionManager: {
+			getBranch: () => customEntries as never,
+			appendCustomEntry: (customType: string, data?: unknown) => {
+				appended.push({ customType, data });
+				return "entry-id";
+			},
+		} as never,
+	};
+	return { session, appended };
+}
+
+describe("codemode", () => {
+	it("runs a script in the sandbox and returns only text() output", async () => {
+		const calls: unknown[] = [];
+		const { session } = sessionWith([
+			tool("echo", args => {
+				calls.push(args);
+				return text(JSON.stringify(args));
+			}),
+			tool("add", args => {
+				const { a, b } = args as { a: number; b: number };
+				return text(String(a + b));
+			}),
+		]);
+		const result = await executeCodemode({
+			toolCallId: "cm-1",
+			code: `const [a, b] = await Promise.all([tools.echo({ v: 1 }), tools.echo({ v: 2 })]); text(a); return b;`,
+			session,
+		});
+		expect(result.isError).toBeUndefined();
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain('{"v":1}');
+		expect(output).toContain('{"v":2}');
+		expect(output).not.toContain("echo tool");
+		expect(calls).toEqual([{ v: 1 }, { v: 2 }]);
+		expect(result.details?.calls.map(call => [call.name, call.status])).toEqual([
+			["echo", "ok"],
+			["echo", "ok"],
+		]);
+	}, 30_000);
+
+	it("has no host capabilities inside the sandbox", async () => {
+		const { session } = sessionWith([]);
+		const result = await executeCodemode({
+			toolCallId: "cm-2",
+			code: `return { bun: typeof Bun, process: typeof process, fetch: typeof fetch, require: typeof require, ws: typeof WebAssembly };`,
+			session,
+		});
+		expect(result.isError).toBeUndefined();
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(JSON.parse(output.slice(output.indexOf("{")))).toEqual({
+			bun: "undefined",
+			process: "undefined",
+			fetch: "undefined",
+			require: "undefined",
+			ws: "undefined",
+		});
+	}, 30_000);
+
+	it("rejects a nested call the approval gate denies and keeps running", async () => {
+		const denied = tool("denied", () => text("should not run"));
+		(denied as unknown as { approval: string }).approval = "exec";
+		const { session } = sessionWith([denied], { approvalMode: "always-ask" });
+		const result = await executeCodemode({
+			toolCallId: "cm-3",
+			code: `try { await tools.denied({}); text("ran"); } catch (error) { text("denied: " + error.message); } return "after";`,
+			session,
+		});
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain("denied:");
+		expect(output).toContain("after");
+		expect(output).not.toContain("should not run");
+	}, 30_000);
+
+	it("persists store() writes on the branch and loads them on the next call", async () => {
+		const { session, appended } = sessionWith([], {
+			customEntries: [{ customType: "codemode-store", data: { set: { prior: 7 }, delete: [] } }],
+		});
+		const result = await executeCodemode({
+			toolCallId: "cm-4",
+			code: `const seen = load("prior"); store("next", seen + 1); return seen;`,
+			session,
+		});
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain("7");
+		expect(appended).toEqual([{ customType: "codemode-store", data: { set: { next: 8 }, delete: [] } }]);
+		expect(
+			readCodemodeStore([{ type: "custom", customType: "codemode-store", data: { set: { next: 8 }, delete: [] } }]),
+		).toEqual({
+			next: 8,
+		});
+	}, 30_000);
+
+	it("ends a runaway script at its deadline", async () => {
+		const { session } = sessionWith([]);
+		const result = await executeCodemode({
+			toolCallId: "cm-5",
+			code: `// @options: {"timeout_ms": 300}\nwhile (true) {}`,
+			session,
+		});
+		expect(result.isError).toBe(true);
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain("Script timed out");
+	}, 30_000);
+
+	it("surfaces a structured value for the tools scripts read", async () => {
+		const glob = tool("glob", () => ({
+			content: [{ type: "text", text: "a.ts\nb.ts" }],
+			details: { files: ["a.ts", "b.ts"], fileCount: 2, truncated: false },
+		}));
+		const { session } = sessionWith([glob]);
+		const result = await executeCodemode({
+			toolCallId: "cm-6",
+			code: `const value = await tools.glob({ pattern: "*.ts" }); return value.count + ":" + value.files.join(",");`,
+			session,
+		});
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain("2:a.ts,b.ts");
+	}, 30_000);
+
+	it("exposes the codemode tool class with its session catalog description", () => {
+		const { session } = sessionWith([tool("read", () => text(""))]);
+		const codemode = new CodemodeTool(session);
+		expect(codemode.name).toBe("codemode");
+		expect(codemode.loadMode).toBe("essential");
+		expect(codemode.description).toContain("tools.<name>");
+		expect(codemode.description).toContain("read");
+	});
+});
