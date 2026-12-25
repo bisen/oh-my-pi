@@ -693,12 +693,7 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 			}
 			const details = valueRecord && isRecord(valueRecord.details) ? valueRecord.details : undefined;
 			if (resolvedName === "task" && details && details.usage !== undefined) record.usage = details.usage;
-			// A bridged write/edit has no top-level toolResult: let prewalk arm on it at the turn boundary.
-			session.recordBridgedToolResult?.(resolvedName, {
-				content: [],
-				details: valueRecord?.details,
-				isError: valueRecord?.isError === true,
-			});
+			// Prewalk arming happens inside `runSessionTool` (eval tool-bridge), shared with eval `tool.*`.
 			record.status = "ok";
 			publish();
 			if (typeof value === "string") {
