@@ -20,6 +20,7 @@ import "./seg";
 import "./status";
 import "./editor";
 import "./input";
+import "./slider";
 // Field kinds come with their input behaviour (the terminal edits them natively).
 import "../widgets/editor";
 import "../widgets/input";

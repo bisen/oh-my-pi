@@ -164,6 +164,7 @@ import {
 } from "../../ui/overlays/pickers/session-selector";
 import { ThinkingSelector } from "../../ui/overlays/pickers/thinking-selector";
 import { TreeSelector } from "../../ui/overlays/pickers/tree-selector";
+import { FamilyGraphOverlay } from "../../ui/overlays/pickers/family-graph";
 import { PluginSelector } from "../../ui/overlays/plugins/selector";
 import { createPluginSettingsPage } from "../../ui/overlays/plugins/settings";
 import { SettingsWindow, type StatusLinePreview } from "../../ui/overlays/settings/settings";
@@ -2950,6 +2951,30 @@ export class SelectorController {
 		// Loaded on use, like the menu above: the tools pull in profiling and report bundling.
 		const { DebugTools } = await import("../../debug");
 		await new DebugTools(this.ctx).run(id);
+	}
+
+	/** `/graph`: the session family as a node-link graph over a replay timeline (live until scrubbed). */
+	showSessionGraph(observers: SessionObserverRegistry): void {
+		const sessionFile = this.ctx.sessionManager.getSessionFile() ?? null;
+		if (!sessionFile) {
+			this.ctx.showStatus("No session file to graph");
+			return;
+		}
+		const size = this.ctx.shell.size;
+		const handle = this.#showScreen(
+			() =>
+				fullscreenMenuView(
+					"session-graph",
+					FamilyGraphOverlay({
+						sessionFile,
+						sessionName: this.ctx.sessionManager.getSessionName() ?? undefined,
+						observers,
+						terminalRows: () => size().rows,
+						onDone: () => handle.close(),
+					}),
+				),
+			{ focus: root => layerContent(root) },
+		);
 	}
 
 	/** Open the `/effort` picker for the viewed session (the focused subagent's, else main). */

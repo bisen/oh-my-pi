@@ -826,6 +826,12 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: clearThen(ctx => ctx.showTreeSelector()),
 	},
 	{
+		name: "graph",
+		icon: "tree",
+		description: "Open the session family graph (subagents, messages, timeline replay)",
+		handleTui: thenClear(ctx => ctx.showSessionGraph()),
+	},
+	{
 		name: "login",
 		icon: "signIn",
 		description: "Login with OAuth provider",

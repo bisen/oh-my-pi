@@ -41,6 +41,8 @@ export type UiEvent =
 	  }
 	/** An annotated picture, edited pasted-text content, or a committed slider value. */
 	| { readonly type: "change"; readonly key: string; readonly value: TspPicture | string | number }
+	/** A `slider` with `input` reached a new value while a press or drag moved the thumb; its `change` follows on release. */
+	| { readonly type: "input"; readonly key: string; readonly value: number }
 	/** An edit over the selection of an `editor`/`input` (see {@link TextEdit}). */
 	| ({ readonly type: "edit"; readonly key: string } & TextEdit)
 	/** Undo the last change to an `editor`/`input`'s text. */

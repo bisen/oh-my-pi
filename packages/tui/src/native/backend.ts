@@ -148,6 +148,8 @@ function toUiEvent(
 			return "item" in event
 				? { type: "change", key, item: event.item, value: event.value }
 				: { type: "change", key, value: event.value };
+		case "input":
+			return { type: "input", key, value: event.value };
 		case "comment":
 			return "comment" in event
 				? { type: "commentNote", key, comment: event.comment, note: event.note }

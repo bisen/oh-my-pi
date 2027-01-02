@@ -85,6 +85,7 @@ export const TSP_KINDS = [
 	"tabs",
 	"editor",
 	"input",
+	"slider",
 	"button",
 	"buttons",
 	"menu",
@@ -910,6 +911,28 @@ export interface TspEditorProps {
 	hold?: readonly string[];
 }
 export type TspInputProps = Omit<TspEditorProps, "maxLines">;
+
+/** A value dragged along a track: a timeline scrubber, an opacity, a threshold. */
+export interface TspSliderProps {
+	/** The value, clamped to `min`..`max` and moved to the nearest step. */
+	value?: number;
+	min?: number;
+	max?: number;
+	/** Distance between values, counted from `min`. */
+	step?: number;
+	/** The name at the left of the track; the thumb's accessible name. */
+	label?: string;
+	/** Written after the number (`%`, `ms`, `px`). */
+	unit?: string;
+	format?: "number" | "percent" | "duration";
+	/** Tick marks under the track: every step (`true`), `n` equal parts, or values to mark. */
+	ticks?: boolean | number | readonly number[];
+	variant?: "default" | "accent";
+	/** Dimmed and inert; a string is the reason, shown as the track's tooltip. */
+	disabled?: boolean | string;
+	/** Also send `input` with each new value while a press or drag moves the thumb. */
+	input?: boolean;
+}
 export interface TspStatusProps {
 	transparent?: boolean;
 }
@@ -1601,6 +1624,7 @@ export interface TspPropsByKind {
 	tabs: TspTabsProps;
 	editor: TspEditorProps;
 	input: TspInputProps;
+	slider: TspSliderProps;
 	button: TspButtonProps;
 	buttons: TspButtonsProps;
 	menu: TspMenuProps;
@@ -1629,7 +1653,9 @@ export interface TspPropsByKind {
  */
 export type TspProps<K extends TspKind = TspKind> = [K] extends ["chart"]
 	? TspChartProps & Omit<TspCommonProps, "min" | "max">
-	: TspPropsByKind[K] & TspCommonProps;
+	: [K] extends ["slider"]
+		? TspSliderProps & Omit<TspCommonProps, "min" | "max">
+		: TspPropsByKind[K] & TspCommonProps;
 
 /**
  * A node tree carried inside a prop (a {@link TspCommonProps.hovercard}): a
@@ -1817,6 +1843,8 @@ export type TspEvent =
 	| { ev: "change"; sf: string; id: string; value: string }
 	/** The user committed a `slider` value. */
 	| { ev: "change"; sf: string; id: string; value: number }
+	/** A `slider` with `input: true` reached a new value while a press or drag moved the thumb; its `change` follows on release. */
+	| { ev: "input"; sf: string; id: string; value: number }
 	/** The user edited a `doc` (~300 ms after typing pauses, and when editing ends): `text` is its full new source. */
 	| { ev: "change"; sf: string; id: string; text: string }
 	/**

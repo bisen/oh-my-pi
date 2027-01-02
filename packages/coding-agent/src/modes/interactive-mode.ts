@@ -8189,6 +8189,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#selectorController.showTreeSelector();
 	}
 
+	showSessionGraph(): void {
+		this.#selectorController.showSessionGraph(this.#observerRegistry);
+	}
+
 	showThinkingSelector(): void {
 		this.#selectorController.showThinkingSelector();
 	}

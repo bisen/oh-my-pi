@@ -1,0 +1,222 @@
+/*
+ * `/graph` in Tern (`el` rows + a native slider timeline): a depth-indented
+ * spawn tree with 2px connector rails and elbows, per-kind lane colors from
+ * Tern's git palette (`--lane-N`), status glyphs, message-count pills, and a
+ * compressed-timeline strip whose ruler and collapsed-gap labels are placed
+ * by the generated `.p0`–`.p100` classes (see `family-graph-native.tsx`).
+ * Depth indent, lane width and column lefts are generated there too.
+ */
+.fg {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 10px 12px 8px;
+	font-size: 13px;
+	min-width: 0;
+}
+.fg-head {
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+	min-width: 0;
+}
+.fg-title {
+	color: var(--accent, #5b8dff);
+	font-weight: 600;
+}
+.fg-facts {
+	color: var(--t3, inherit);
+	font-size: 12px;
+	font-variant-numeric: tabular-nums;
+}
+.fg-note {
+	color: var(--t3, inherit);
+	padding: 4px 2px;
+}
+.fg-note.error {
+	color: var(--bad, #e5484d);
+}
+.fg-note.warning {
+	color: var(--warn, #d98a0b);
+}
+.fg-graph {
+	display: flex;
+	flex-direction: column;
+	padding: 2px 0;
+	min-width: 0;
+}
+.fg-row {
+	position: relative;
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	height: 26px;
+	padding-right: 10px;
+	border-radius: 6px;
+	min-width: 0;
+}
+.fg-row:hover {
+	background: var(--l1, rgb(127 127 127 / 8%));
+}
+.fg-row.ended {
+	opacity: 0.55;
+}
+.fg-row.active .fg-name {
+	font-weight: 600;
+}
+.fg-lanes {
+	position: absolute;
+	left: 10px;
+	top: 0;
+	bottom: 0;
+	flex: none;
+}
+.fg-rail {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	width: 2px;
+	box-sizing: border-box;
+	border-right: 2px solid var(--lc);
+}
+/* From the parent's lane line down to the row's middle, then across to the glyph. */
+.fg-elbow {
+	position: absolute;
+	top: 0;
+	height: 50%;
+	width: 12px;
+	box-sizing: border-box;
+	border-left: 2px solid var(--lc);
+	border-bottom: 2px solid var(--lc);
+}
+.fg-elbow.last {
+	border-bottom-left-radius: 3px;
+}
+.fg-glyph {
+	flex: none;
+	width: 12px;
+	text-align: center;
+	color: var(--lc);
+	line-height: 1;
+}
+.fg-glyph.st-running {
+	color: var(--accent, #5b8dff);
+}
+.fg-glyph.st-idle {
+	color: var(--ok, light-dark(#2fae74, #3ecf8e));
+}
+.fg-glyph.st-parked,
+.fg-glyph.st-pending,
+.fg-glyph.st-ended {
+	color: var(--t3, inherit);
+}
+.fg-glyph.st-aborted {
+	color: var(--bad, #e5484d);
+}
+.fg-name {
+	flex: 0 1 auto;
+	min-width: 0;
+	color: var(--t1, inherit);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.fg-state {
+	flex: none;
+	color: var(--t3, inherit);
+	font-size: 11.5px;
+}
+.fg-msg {
+	flex: none;
+	margin-left: auto;
+	padding: 1px 6px;
+	border-radius: 999px;
+	background: rgb(from var(--accent, #5b8dff) r g b / 12%);
+	color: var(--accent, #5b8dff);
+	font-size: 11.5px;
+	font-variant-numeric: tabular-nums;
+}
+.fg-timeline {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	padding: 6px 2px 0;
+	border-top: 1px solid var(--l1, rgb(127 127 127 / 10%));
+	min-width: 0;
+}
+.fg-ruler {
+	position: relative;
+	height: 16px;
+	margin: 0 6px;
+}
+.fg-tick {
+	position: absolute;
+	top: 0;
+	transform: translateX(-50%);
+	color: var(--t3, inherit);
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+.fg-gaps {
+	position: relative;
+	height: 16px;
+	margin: 0 6px;
+}
+.fg-gap {
+	position: absolute;
+	top: 0;
+	transform: translateX(-50%);
+	color: var(--warn, #d98a0b);
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+.fg-readout {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	font-size: 12px;
+	font-variant-numeric: tabular-nums;
+}
+.fg-mode {
+	color: var(--t3, inherit);
+}
+.fg-mode.live {
+	color: var(--accent, #5b8dff);
+	font-weight: 600;
+}
+.fg-mode.playing {
+	color: var(--accent, #5b8dff);
+}
+.fg-speed,
+.fg-zoom {
+	color: var(--t3, inherit);
+}
+.fg-clock {
+	color: var(--t2, inherit);
+}
+.fg-hints {
+	color: var(--t3, inherit);
+	font-size: 11.5px;
+	padding-top: 2px;
+}
+/* Per-kind lane colors: Tern's git graph palette, with its values as fallbacks. */
+.kind-main {
+	--lc: var(--lane-0, light-dark(#3d6fff, #5b8dff));
+}
+.kind-vibe {
+	--lc: var(--lane-1, light-dark(#a86af4, #b98cff));
+}
+.kind-task {
+	--lc: var(--lane-2, light-dark(#2fae74, #3ecf8e));
+}
+.kind-fork {
+	--lc: var(--lane-3, light-dark(#e8552d, #ff7a4d));
+}
+.kind-continuation {
+	--lc: var(--lane-4, light-dark(#16a3c4, #35c7e6));
+}
+.kind-advisor {
+	--lc: var(--lane-5, light-dark(#d98a0b, #f5b13d));
+}

@@ -48,6 +48,8 @@ export interface UiHandlers {
 	onRange?: (from: number, to: number, event: Extract<UiEvent, { type: "range" }>) => void;
 	onAction?: (act: string, event: Extract<UiEvent, { type: "action" }>) => void;
 	onChange?: (event: Extract<UiEvent, { type: "change" }>) => void;
+	/** A `slider` moved while dragged (`input: true`); the committed value follows as a `change`. */
+	onInput?: (value: number, event: Extract<UiEvent, { type: "input" }>) => void;
 	onEdit?: (event: Extract<UiEvent, { type: "edit" }>) => void;
 	onUndo?: (event: Extract<UiEvent, { type: "undo" }>) => void;
 	onSend?: (text: string, event: Extract<UiEvent, { type: "send" }>) => void;
@@ -74,6 +76,7 @@ const HANDLER_NAMES = nameSet([
 	"onRange",
 	"onAction",
 	"onChange",
+	"onInput",
 	"onEdit",
 	"onUndo",
 	"onSend",

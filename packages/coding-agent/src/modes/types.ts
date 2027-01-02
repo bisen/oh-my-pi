@@ -1149,6 +1149,8 @@ export interface InteractiveModeContext {
 	/** Run debug tool `id` directly (`/debug <tool>`); warns when no tool has that id. */
 	runDebugTool(id: string): Promise<void>;
 	showAgentHub(options?: AgentHubOpenOptions): void;
+	/** `/graph`: the session family as a node-link graph over a replay timeline. */
+	showSessionGraph(): void;
 	resetObserverRegistry(): void;
 
 	// Input handling

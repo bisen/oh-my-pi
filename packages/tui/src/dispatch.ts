@@ -55,6 +55,9 @@ function deliver(node: UiNode, event: UiEvent): boolean {
 		case "change":
 			if (h.onChange) return (h.onChange(event), true);
 			break;
+		case "input":
+			if (h.onInput) return (h.onInput(event.value, event), true);
+			break;
 		case "edit":
 			if (h.onEdit) return (h.onEdit(event), true);
 			break;
